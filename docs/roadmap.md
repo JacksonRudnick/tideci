@@ -1,0 +1,211 @@
+# tideci — Roadmap
+
+Each milestone ends with something you can run and test. Don't start the next one until the "done when" list passes. Section numbers (§) refer to DESIGN.md.
+
+Size: **S** = an evening or two, **M** = about a week of evenings, **L** = more than that.
+
+---
+
+## Phase 1 — The engine (no database, no web)
+
+Goal: a job file runs correctly from the command line. Everything later builds on this, so it's worth getting it solid.
+
+### M0 — Repo setup (S)
+- [ ] Cargo project: package `tideci`, binary `tide`
+- [ ] `rust-toolchain.toml`, `.gitignore`, `.dockerignore`, LICENSE, README stub
+- [ ] CLI skeleton with `clap`: `tide run <file>`, `tide serve` (empty for now)
+- [ ] CI: fmt, clippy, test
+
+**Done when:** `cargo test` and CI pass on an empty project.
+
+### M1 — Load and validate job files (M)
+- [ ] Lua state with sandbox (§4.6): only allowed libraries, memory limit
+- [ ] `required()` marker as Rust userdata
+- [ ] Loader (§4.7): result must be a table, known keys only, check `params`, `steps`, `always`
+- [ ] Steps read in order as a proper list. Gaps and non-list tables are errors
+- [ ] Placeholder parsing (§4.3): split arguments into text and param references, unknown names are errors
+- [ ] Collect all errors, with file and line where Lua gives one
+- [ ] `tide run --check <file>` prints the parsed job or all errors
+- [ ] Test fixtures: valid files, each kind of mistake, a file with 3 mistakes
+
+**Done when:** every fixture gives the expected result, and error messages are readable without looking at the code.
+
+**Watch out:** reading tables with `pairs` gives random order. Use list-style reading for `steps`.
+
+### M2 — Run steps (M)
+- [ ] Fresh Lua state per run, with `ctx` built from file defaults
+- [ ] Command-list steps: fill placeholders, run without a shell
+- [ ] Function steps: call with `ctx`
+- [ ] `cmd`, `log`, `notify` (stub that just logs) as globals, erroring during load
+- [ ] Run-level info stored as Lua app data (§7.5)
+- [ ] First failed step stops the run. `always` runs at the end with `ctx.status` and `ctx.failed_step`
+- [ ] `tide run <file>` runs in the current folder, logs to the terminal
+- [ ] `--param name=value` flag to override params
+
+**Done when:** `examples/jobs/hello.lua` and a fake build job run end to end, failures stop at the right step, and `always` sees the right status.
+
+### M3 — Solid process handling (M)
+- [ ] Pipes for stdout and stderr, read on two threads at the same time
+- [ ] Line handling: number and timestamp each line, mask secrets
+- [ ] Each child in its own process group
+- [ ] Deadline and cancel flag, checked in the `cmd` wait loop
+- [ ] Lua instruction hook checking the deadline and cancel flag (§4.6)
+- [ ] Kill the whole process group on timeout or cancel, reap it
+- [ ] `always` grace period after a timeout
+- [ ] Ctrl+C in `tide run` acts as cancel
+
+**Done when these tests pass:**
+- a process printing a lot to both stdout and stderr finishes (no hang)
+- `sleep 100` with a 1s timeout ends as `timed_out`
+- a script that starts background children leaves **nothing** running after a timeout (check with `ps`)
+- `while true do end` in a function step ends as `timed_out`
+- a secret param value never appears in output
+
+**Watch out:** this is the milestone where subtle bugs hide. The hang and leftover-process tests are the important ones.
+
+---
+
+## Phase 2 — Server core (database, git, queue)
+
+Goal: tideci runs as a service, stores jobs and runs, and fetches job files from git. Still no web UI; use a small dev CLI to create jobs.
+
+### M4 — Database (M)
+- [ ] sqlx with SQLite, WAL mode, `migrations/` at the repo root
+- [ ] Tables from §12
+- [ ] Query modules per table group
+- [ ] `cargo sqlx prepare` and commit `.sqlx/`. Add a CI check that it's up to date
+- [ ] Data folder layout (§3.1) created on startup
+- [ ] Dev CLI: `tide dev create-job`, `tide dev list-jobs`
+
+**Done when:** jobs and folders can be created, listed, and nested, and survive restarts.
+
+### M5 — Git (M)
+- [ ] Generate the ed25519 key on first start. Command to print the public key
+- [ ] `known_hosts` with GitHub's published keys built in, strict checking
+- [ ] Partial clone with sparse checkout into `.gitcache/` (§5.2)
+- [ ] Fetch newest or pinned commit, compare commit and content hash, save new versions
+- [ ] Fetch failure: fall back to the saved copy with a warning, fail if pinned and missing
+- [ ] Record the version on each run
+
+**Done when:** a job pointed at a real private repo fetches only its Lua file, editing and pushing the file creates a new version, and unplugging the network falls back correctly.
+
+**Watch out:** check what `.gitcache` actually downloads on a big repo. If it pulls everything, the clone flags are wrong.
+
+### M6 — Dispatcher and run lifecycle (L)
+- [ ] `tide serve` starts tokio and the dispatcher
+- [ ] Run rows and the full lifecycle (§7.4): fetch → load → params → steps → always → status
+- [ ] Per-job run numbers
+- [ ] Each run on its own blocking thread, talking over channels
+- [ ] Queue in the database: at most one queued per job, oldest first, concurrency limit
+- [ ] Logs written to `jobs/<id>/runs/<n>.log`
+- [ ] Params merge with saved overrides (§4.2), required check, saved per run
+- [ ] Startup recovery: `running` → `interrupted`
+- [ ] Shutdown: stop new runs, wait 30s, kill, mark interrupted
+- [ ] Dev CLI: `tide dev run <job>`, `tide dev cancel <run>`
+
+**Done when:** 5 jobs queued at once with a limit of 2 run correctly, killing the daemon mid-run leaves `interrupted` runs after restart, and `docker stop`-style shutdown works.
+
+---
+
+## Phase 3 — Web UI
+
+Goal: you can do everything from the browser.
+
+### M7 — Auth and setup (M)
+- [ ] axum app, askama templates, htmx vendored, static files embedded
+- [ ] Setup code printed on first start, setup page (account + §2.1 settings)
+- [ ] argon2id passwords, session cookies with hashed tokens
+- [ ] `tide reset-password`
+- [ ] Login and logout. Every other page requires a login
+
+**Done when:** a fresh data folder walks you through setup, the setup page refuses a wrong code, and a reset password works.
+
+### M8 — Jobs and runs in the browser (L)
+- [ ] Folder tree with last status
+- [ ] Create, rename, and move folders and jobs
+- [ ] Job page: all settings, env and param overrides with secret toggles, orphaned overrides, config errors
+- [ ] Refresh button (fetch + validate without running)
+- [ ] Run Now dialog with editable params and optional commit
+- [ ] Run history and run page (static log for now)
+- [ ] Cancel button
+
+**Done when:** you can set up and run your Game of Life job entirely from the browser.
+
+### M9 — Live logs (M)
+- [ ] Broadcast registry keyed by run ID
+- [ ] SSE route: subscribe, send the file, then live lines, skipping duplicate line numbers
+- [ ] End event when the run finishes
+- [ ] nginx config with `proxy_buffering off`, tested behind the proxy
+
+**Done when:** opening a run halfway through shows the full log with no gaps or duplicates, and it works through nginx.
+
+---
+
+## Phase 4 — Automation
+
+Goal: jobs run on their own and tell you when something breaks. **After this phase tideci is usable day to day.** Switch your real jobs over here.
+
+### M10 — Scheduler (M)
+- [ ] Cron parsing with a timezone-aware crate
+- [ ] Global timezone setting
+- [ ] Next 5 run times shown in the editor and on the job page
+- [ ] Enqueue on schedule, folding into an existing queued run
+- [ ] Catch-up on startup for jobs with it turned on
+
+**Done when:** an every-minute job runs every minute, and a daylight saving change doesn't double-run or skip anything unexpected. Test this by faking the clock, not by waiting until March.
+
+### M11 — Notifications (S)
+- [ ] `Notifier` trait, ntfy backend, settings page
+- [ ] Notify-on-failure checkbox, failure alert content (§9), recovery alert
+- [ ] Real `notify()` in Lua
+- [ ] "Send test notification" button
+
+**Done when:** a failing job pings your phone with a working link, and fixing it sends a recovery alert.
+
+### M12 — Move real jobs over (S)
+- [ ] Game of Life README job on tideci, cron job removed
+- [ ] At least one build job
+- [ ] Run it for a week. Write down everything that annoys you
+
+---
+
+## Phase 5 — Polish
+
+### M13 — Run details (M)
+- [ ] Step list with status and timing on the run page
+- [ ] "View job file" for the version used, diff against the previous version
+- [ ] Workspace browser: read-only, path checks (§10.2), wipe button
+- [ ] Retention cleanup task
+
+**Done when:** a path like `../../etc/passwd` in the workspace browser is refused (write a test for it).
+
+### M14 — Export / import (M)
+- [ ] TOML export, secrets encrypted with `age`
+- [ ] Import with passphrase, preview, merge
+
+**Done when:** export, wipe the data folder, set up fresh, import, and every job and secret comes back.
+
+### M15 — Packaging (S)
+- [ ] Multi-stage Dockerfile: compile in a Rust image, copy the binary + `git` + `ssh` into a slim runtime image
+- [ ] Non-root user with configurable user/group IDs
+- [ ] `Dockerfile.custom.example`, `compose.example.yml` (with stop timeout), `nginx.example.conf`
+- [ ] README quick start, screenshots
+
+**Done when:** someone could run it from the README alone.
+
+### M16 — tideci builds itself (S)
+- [ ] `tide.lua` in the tideci repo: fmt, clippy, test, build image
+
+---
+
+## After v1 (see §16)
+
+Webhooks first, since the trigger columns already support them. Then polling for code commits, typed params, and the rest of §16, based on what M12 showed you actually need.
+
+---
+
+## Rules for staying on track
+
+- **Phase 1 is the foundation.** If M3's tests are flaky, fix that before touching the web UI.
+- **Use it as soon as possible.** M12 is the real test. Things you think you need before it can usually wait until after it.
+- **New ideas go to §16 in DESIGN.md,** not into the current milestone.

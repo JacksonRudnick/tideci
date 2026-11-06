@@ -1,0 +1,10 @@
+[package]
+name = "tideci"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "tide"
+
+[dependencies]
+mlua = "0.12.2"
