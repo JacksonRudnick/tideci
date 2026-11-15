@@ -2,9 +2,10 @@
 //! so it survives restarts. Each started run gets its own blocking thread.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sqlx::SqlitePool;
 use tokio::runtime::Handle;
@@ -18,13 +19,23 @@ use crate::stop::Cancel;
 /// How often the queue is checked.
 const POLL_EVERY: Duration = Duration::from_secs(1);
 
-pub async fn run(pool: SqlitePool, data_dir: PathBuf) {
+pub async fn run(pool: SqlitePool, data_dir: PathBuf, shutdown: impl Future<Output = ()>) {
+    // Runs that were running when the daemon last stopped can no longer finish.
+    if let Err(e) =
+        runs::interrupt_running(&pool, "the daemon stopped while this run was running").await
+    {
+        eprintln!("cannot mark interrupted runs: {e}");
+    }
     let handle = Handle::current();
     let mut tick = tokio::time::interval(POLL_EVERY);
+    tokio::pin!(shutdown);
     // The cancel signal of each run this dispatcher started, while it may still be running.
     let mut cancels: HashMap<i64, Arc<Cancel>> = HashMap::new();
     loop {
-        tick.tick().await;
+        tokio::select! {
+            _ = &mut shutdown => break,
+            _ = tick.tick() => {}
+        }
         if let Err(e) = runs::cancel_queued(&pool).await {
             eprintln!("cannot cancel queued runs: {e}");
         }
@@ -82,6 +93,8 @@ pub async fn run(pool: SqlitePool, data_dir: PathBuf) {
             });
         }
     }
+
+    stop_running(&pool, &cancels).await;
 }
 
 /// How many runs may start now, which jobs already have a run going, and the queued runs oldest
@@ -94,4 +107,45 @@ async fn plan(pool: &SqlitePool) -> db::Result<(usize, Vec<i64>, Vec<(i64, i64)>
         .saturating_sub(running.len());
     let busy = running.iter().map(|(_, job_id, _)| *job_id).collect();
     Ok((slots, busy, runs::queued(pool).await?))
+}
+
+/// How long running runs get to stop, `always` included, before their jobs are killed.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
+
+/// How long killed runs get to record their end, before they are marked interrupted.
+const KILL_WAIT: Duration = Duration::from_secs(5);
+
+/// Stops the runs still going: each gets a cancel, so its `always` runs. After the grace period
+/// their jobs are killed, and any run that still has not ended is marked interrupted.
+async fn stop_running(pool: &SqlitePool, cancels: &HashMap<i64, Arc<Cancel>>) {
+    for cancel in cancels.values().filter(|cancel| !cancel.requested()) {
+        cancel.request();
+    }
+    if wait_until_idle(pool, SHUTDOWN_GRACE).await {
+        return;
+    }
+    // A second request kills the jobs that are still running.
+    for cancel in cancels.values() {
+        cancel.request();
+    }
+    if !wait_until_idle(pool, KILL_WAIT).await {
+        let note = "the daemon stopped before this run finished";
+        if let Err(e) = runs::interrupt_running(pool, note).await {
+            eprintln!("cannot mark interrupted runs: {e}");
+        }
+    }
+}
+
+/// Waits until no run is running, for at most `within`. Returns whether none was.
+async fn wait_until_idle(pool: &SqlitePool, within: Duration) -> bool {
+    let deadline = Instant::now() + within;
+    loop {
+        if matches!(runs::running(pool).await, Ok(running) if running.is_empty()) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE runs SET status = 'interrupted', error = ?, finished_at = ?\n         WHERE status = 'running'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "a26ab12ea55021f5ea645caea487741b523fa1b00a038da2aeeb76becafa7f18"
+}

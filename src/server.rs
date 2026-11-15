@@ -18,11 +18,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         ssh::prepare(&data_dir)?;
         ssh::store_builtin_hosts(&pool).await?;
         let mut terminate = signal(SignalKind::terminate())?;
-        tokio::select! {
-            _ = dispatcher::run(pool, data_dir) => {}
-            _ = tokio::signal::ctrl_c() => {}
-            _ = terminate.recv() => {}
-        }
+        let shutdown = async move {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            }
+        };
+        dispatcher::run(pool, data_dir, shutdown).await;
         Ok(())
     })
 }

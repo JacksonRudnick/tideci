@@ -313,3 +313,17 @@ pub async fn cancel_queued(pool: &SqlitePool) -> Result<()> {
     .await?;
     Ok(())
 }
+
+/// Marks every run still `running` as interrupted, with `note` as its error. Used on startup, when
+/// nothing is running, and at shutdown for runs that did not end in time.
+pub async fn interrupt_running(pool: &SqlitePool, note: &str) -> Result<()> {
+    sqlx::query!(
+        "UPDATE runs SET status = 'interrupted', error = ?, finished_at = ?
+         WHERE status = 'running'",
+        note,
+        now()
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}

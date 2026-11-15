@@ -78,6 +78,7 @@ fn exit_code(outcome: Outcome) -> i32 {
         Outcome::ConfigError => CONFIG_ERROR,
         Outcome::TimedOut => 3,
         Outcome::Cancelled => 4,
+        Outcome::Interrupted => 5,
     }
 }
 

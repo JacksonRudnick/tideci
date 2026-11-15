@@ -236,10 +236,17 @@ fn run_job(
     let config = RunConfig {
         start,
         timeout: timeout(&job),
-        cancel,
+        cancel: Arc::clone(&cancel),
         on_step: record_steps(pool.clone(), handle.clone(), run.run_id),
     };
-    (supervisor::run(config, log), None)
+    let outcome = supervisor::run(config, log);
+    if outcome == Outcome::Cancelled && cancel.forced() {
+        return (
+            Outcome::Interrupted,
+            Some("the daemon stopped before this run finished".into()),
+        );
+    }
+    (outcome, None)
 }
 
 /// Logs the error and returns it with the outcome.

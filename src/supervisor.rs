@@ -120,7 +120,8 @@ fn supervise(
                 false => "the run did not stop in time",
             };
             log.print_past_cap(&format!("{why}, so its job process was killed"));
-            // Events the job sent before it died still belong in the log.
+            // Events the job sent before it died still belong in the log. A command it started just
+            // before it died can report its group only now, so kill the groups again after draining.
             let until = Instant::now() + DRAIN;
             while Instant::now() < until {
                 match poll(&rx) {
@@ -129,6 +130,7 @@ fn supervise(
                     Polled::Closed => break,
                 }
             }
+            kill_run(&child, &state.groups);
             break;
         }
         match poll(&rx) {

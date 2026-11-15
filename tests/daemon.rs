@@ -816,3 +816,159 @@ fn cancelling_a_finished_run_is_refused_and_changes_nothing() {
     wait_for_status(&data, "game", number, "passed");
     drop(daemon);
 }
+
+/// Sends `signal` to the daemon and waits for it to exit.
+fn stop_with(daemon: &mut Daemon, signal: i32) -> Duration {
+    let started = Instant::now();
+    // SAFETY: the pid belongs to the child this struct owns.
+    unsafe {
+        libc::kill(daemon.0.id() as i32, signal);
+    }
+    let _ = daemon.0.wait();
+    started.elapsed()
+}
+
+/// Waits up to five seconds for no process matching `pattern` to remain. Killed processes are
+/// reaped a moment after the run records its end, so a brief wait is needed before calling one
+/// left behind.
+fn assert_gone(pattern: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let left = Command::new("pgrep")
+            .args(["-f", pattern])
+            .output()
+            .unwrap();
+        if left.stdout.is_empty() {
+            return;
+        }
+        if Instant::now() >= deadline {
+            let pids = String::from_utf8_lossy(&left.stdout)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(",");
+            let ps = Command::new("ps")
+                .args(["-o", "pid,ppid,pgid,stat,command", "-p", &pids])
+                .output()
+                .unwrap();
+            panic!(
+                "processes left behind: {pattern}\n{}",
+                String::from_utf8_lossy(&ps.stdout)
+            );
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn job_with_always(sleep: u32, always: &str) -> String {
+    format!(
+        "return {{ steps = {{ {{ name = \"sleep\", run = {{ \"sh\", \"-c\", \"sleep {sleep}\" }} }} }}, always = function(ctx) {always} end }}\n"
+    )
+}
+
+#[test]
+fn a_crash_leaves_the_run_interrupted_and_the_queued_run_then_starts() {
+    let (root, url) = setup(
+        "crash",
+        &job_with_always(211, "log(\"always \" .. ctx.status)"),
+    );
+    let data = root.join("data");
+    assert!(
+        dev(&data, &["create-job", "game", "--repo", &url])
+            .status
+            .success()
+    );
+    let mut first = Daemon::start(&data);
+    let one = queue(&data, "game");
+    wait_for_status(&data, "game", one, "running");
+    let two = queue(&data, "game");
+
+    // SIGKILL gives the daemon no chance to clean up.
+    stop_with(&mut first, libc::SIGKILL);
+    let second = Daemon::start(&data);
+    wait_for_status(&data, "game", one, "interrupted");
+    wait_for_status(&data, "game", two, "running");
+    let shown = text(&dev(&data, &["list-runs", "game"]));
+    assert!(
+        shown.contains("the daemon stopped while this run was running"),
+        "{shown}"
+    );
+    drop(second);
+}
+
+#[test]
+fn sigterm_lets_a_short_always_finish_and_the_run_ends_cancelled() {
+    let job = job_with_always(
+        223,
+        "log(\"always done\"); cmd({ \"sh\", \"-c\", \"sleep 1\" })",
+    );
+    let (root, url) = setup("sigterm_always", &job);
+    let data = root.join("data");
+    assert!(
+        dev(&data, &["create-job", "game", "--repo", &url])
+            .status
+            .success()
+    );
+    let mut daemon = Daemon::start(&data);
+    let number = queue(&data, "game");
+    wait_for_status(&data, "game", number, "running");
+
+    let took = stop_with(&mut daemon, libc::SIGTERM);
+    assert!(took < Duration::from_secs(20), "{took:?}");
+    assert!(text(&dev(&data, &["list-runs", "game"])).contains(" cancelled "));
+    let log = run_log(&data, 1, number);
+    assert!(log.contains("always done"), "{log}");
+    assert!(log.contains("status: cancelled"), "{log}");
+}
+
+#[test]
+fn sigterm_with_a_hanging_always_exits_within_the_grace_and_marks_the_run_interrupted() {
+    let (root, url) = setup(
+        "sigterm_hang",
+        &job_with_always(227, "cmd({ \"sh\", \"-c\", \"sleep 229\" })"),
+    );
+    let data = root.join("data");
+    assert!(
+        dev(&data, &["create-job", "game", "--repo", &url])
+            .status
+            .success()
+    );
+    let mut daemon = Daemon::start(&data);
+    let number = queue(&data, "game");
+    wait_for_status(&data, "game", number, "running");
+    thread::sleep(Duration::from_millis(300));
+
+    // The steps are cancelled, then `always` gets 30s in all before its job is killed.
+    let took = stop_with(&mut daemon, libc::SIGTERM);
+    assert!(took >= Duration::from_secs(25), "{took:?}");
+    assert!(took < Duration::from_secs(45), "{took:?}");
+    let listing = text(&dev(&data, &["list-runs", "game"]));
+    assert!(listing.contains(" interrupted "), "{listing}");
+    assert!(
+        listing.contains("the daemon stopped before this run finished"),
+        "{listing}"
+    );
+    assert_gone("sleep 229");
+}
+
+#[test]
+fn no_queued_run_starts_after_sigterm() {
+    let (root, url) = setup("sigterm_queue", &job_with_always(233, "log(\"x\")"));
+    let data = root.join("data");
+    assert!(
+        dev(&data, &["create-job", "game", "--repo", &url])
+            .status
+            .success()
+    );
+    let mut daemon = Daemon::start(&data);
+    let one = queue(&data, "game");
+    wait_for_status(&data, "game", one, "running");
+    let two = queue(&data, "game");
+
+    stop_with(&mut daemon, libc::SIGTERM);
+    assert!(
+        text(&dev(&data, &["list-runs", "game"]))
+            .lines()
+            .any(|l| l.starts_with(&format!("#{two} ")) && l.contains(" queued "))
+    );
+    assert!(!data.join(format!("jobs/1/runs/{two}.log")).exists());
+}

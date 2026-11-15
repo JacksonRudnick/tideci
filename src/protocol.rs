@@ -18,6 +18,8 @@ pub enum Outcome {
     TimedOut,
     Cancelled,
     ConfigError,
+    /// The daemon stopped before the run finished.
+    Interrupted,
 }
 
 /// The snake_case name the log and the wire both use.
