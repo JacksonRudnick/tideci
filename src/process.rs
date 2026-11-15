@@ -41,7 +41,6 @@ pub fn kill_command_group() {
 }
 
 /// The environment a child gets: the scrubbed base, then the caller's variables.
-// shortcut: no GIT_SSH_COMMAND yet, it comes with git (M5).
 fn scrubbed_env(env: &CommandEnv) -> Vec<(String, OsString)> {
     let mut vars = Vec::new();
     for key in ["PATH", "LANG"] {

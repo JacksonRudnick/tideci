@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM known_hosts WHERE builtin = 1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "57013caa6fae9bf53f1815e6f027990bb801a5d4000afaba7849e8ef7f30b064"
+}

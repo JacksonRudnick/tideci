@@ -16,6 +16,7 @@ use crate::loader::{self, JobFile};
 use crate::log::RunLog;
 use crate::params::merge_params;
 use crate::protocol::{CommandEnv, GitInfo, JobStart, Outcome, RunContext, StepEvent};
+use crate::ssh;
 use crate::stop::Cancel;
 use crate::supervisor::{self, RunConfig};
 
@@ -41,7 +42,7 @@ pub fn execute(
     let (outcome, error) = match open_log(&job_dir, run.number) {
         Ok(file) => {
             let mut log = RunLog::new(Box::new(file), &[]);
-            let (outcome, error) = run_job(pool, handle, &job_dir, run, cancel, &mut log);
+            let (outcome, error) = run_job(pool, handle, data_dir, &job_dir, run, cancel, &mut log);
             log.status(&outcome);
             (outcome, error)
         }
@@ -70,11 +71,13 @@ fn open_log(job_dir: &Path, number: i64) -> std::io::Result<File> {
 fn run_job(
     pool: &SqlitePool,
     handle: &Handle,
+    data_dir: &Path,
     job_dir: &Path,
     run: &Claimed,
     cancel: Arc<Cancel>,
     log: &mut RunLog,
 ) -> (Outcome, Option<String>) {
+    let ssh = ssh::git_ssh_command(data_dir);
     let (path, job) = match handle.block_on(jobs::ui_paths(pool)) {
         Ok(paths) => match paths.into_iter().find(|(_, job)| job.id == run.job_id) {
             Some(found) => found,
@@ -91,6 +94,7 @@ fn run_job(
         &job.branch,
         &job.file_path,
         wanted.as_deref(),
+        &ssh,
     ) {
         Ok(fetched) => match handle.block_on(jobs::record_version(
             pool,
@@ -181,7 +185,7 @@ fn run_job(
         env: CommandEnv {
             home: job_dir.display().to_string(),
             workdir: workspace.display().to_string(),
-            vars: Vec::new(),
+            vars: vec![("GIT_SSH_COMMAND".into(), ssh.clone())],
         },
         ctx: context(&job, path, run, fetched.commit),
     };

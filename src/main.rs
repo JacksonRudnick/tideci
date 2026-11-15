@@ -15,6 +15,7 @@ mod process;
 mod protocol;
 mod runner;
 mod server;
+mod ssh;
 mod stop;
 mod supervisor;
 

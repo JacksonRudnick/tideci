@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 
+use crate::config;
 use crate::dev;
 use crate::loader::{self, JobFile};
 use crate::log::RunLog;
@@ -15,6 +16,7 @@ use crate::params::merge_params;
 use crate::protocol::{CommandEnv, JobStart, Outcome, RunContext};
 use crate::runner;
 use crate::server;
+use crate::ssh;
 use crate::stop::Cancel;
 use crate::supervisor::{self, RunConfig};
 
@@ -108,6 +110,8 @@ enum Command {
     },
     /// Start the server
     Serve,
+    /// Print tideci's SSH public key, to add to GitHub
+    PublicKey,
     /// Operator commands that work on the database directly
     Dev {
         #[command(subcommand)]
@@ -189,6 +193,13 @@ pub fn run() {
         }
         Command::Serve => {
             server::run().unwrap_or_else(|e| fail(1, format!("tide serve: {e}")));
+        }
+        Command::PublicKey => {
+            let key = config::create_layout(&config::data_dir())
+                .map_err(|e| e.to_string())
+                .and_then(|()| ssh::public_key(&config::data_dir()).map_err(|e| e.to_string()))
+                .unwrap_or_else(|e| fail(1, format!("cannot read the SSH key: {e}")));
+            println!("{key}");
         }
         Command::Dev { command } => {
             dev::run(command).unwrap_or_else(|e| fail(1, e));

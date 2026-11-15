@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO known_hosts (host, key_line, builtin) VALUES ('github.com', ?, 1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "26c271d1a0693d61bdcd6b6bb69b673c0a2a1a8d3dcf7a58b89cd74b955d7ad5"
+}

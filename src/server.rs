@@ -8,12 +8,15 @@ use tokio::signal::unix::{SignalKind, signal};
 use crate::config;
 use crate::db;
 use crate::dispatcher;
+use crate::ssh;
 
 pub fn run() -> Result<(), Box<dyn Error>> {
     Runtime::new()?.block_on(async {
         let data_dir = config::data_dir();
         config::create_layout(&data_dir)?;
         let pool = db::open(&data_dir).await?;
+        ssh::prepare(&data_dir)?;
+        ssh::store_builtin_hosts(&pool).await?;
         let mut terminate = signal(SignalKind::terminate())?;
         tokio::select! {
             _ = dispatcher::run(pool, data_dir) => {}

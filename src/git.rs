@@ -24,35 +24,45 @@ pub fn fetch(
     branch: &str,
     file_path: &str,
     commit: Option<&str>,
+    ssh: &str,
 ) -> Result<Fetched, String> {
     let cache = job_dir.join(".gitcache");
     let _ = fs::remove_dir_all(&cache);
     let cache = cache.display().to_string();
-    git(&[
-        "clone",
-        "--quiet",
-        "--filter=blob:none",
-        "--sparse",
-        "--no-checkout",
-        "--branch",
-        branch,
-        repo,
-        &cache,
-    ])?;
-    git(&[
-        "-C",
-        &cache,
-        "sparse-checkout",
-        "set",
-        "--no-cone",
-        file_path,
-    ])?;
+    git(
+        ssh,
+        &[
+            "clone",
+            "--quiet",
+            "--filter=blob:none",
+            "--sparse",
+            "--no-checkout",
+            "--branch",
+            branch,
+            repo,
+            &cache,
+        ],
+    )?;
+    git(
+        ssh,
+        &[
+            "-C",
+            &cache,
+            "sparse-checkout",
+            "set",
+            "--no-cone",
+            file_path,
+        ],
+    )?;
     let rev = format!("{}^{{commit}}", commit.unwrap_or("HEAD"));
-    let commit = git(&["-C", &cache, "rev-parse", "--verify", &rev])?
+    let commit = git(ssh, &["-C", &cache, "rev-parse", "--verify", &rev])?
         .trim()
         .to_string();
-    let content = git(&["-C", &cache, "show", &format!("{commit}:{file_path}")])
-        .map_err(|e| format!("cannot read `{file_path}` at {commit}: {e}"))?;
+    let content = git(
+        ssh,
+        &["-C", &cache, "show", &format!("{commit}:{file_path}")],
+    )
+    .map_err(|e| format!("cannot read `{file_path}` at {commit}: {e}"))?;
     let hash: String = Sha256::digest(content.as_bytes())
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -64,10 +74,11 @@ pub fn fetch(
     })
 }
 
-fn git(args: &[&str]) -> Result<String, String> {
+fn git(ssh: &str, args: &[&str]) -> Result<String, String> {
     let out = Command::new("git")
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_SSH_COMMAND", ssh)
         .output()
         .map_err(|e| format!("cannot run git: {e}"))?;
     if out.status.success() {
