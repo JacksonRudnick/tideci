@@ -658,3 +658,161 @@ fn an_override_for_a_removed_param_does_not_break_the_run() {
     assert!(wait_for_run(&data, "game", number).contains(" passed "));
     drop(daemon);
 }
+
+fn wait_for_status(data: &Path, path: &str, number: i64, status: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let line = text(&dev(data, &["list-runs", path]))
+            .lines()
+            .find(|line| line.starts_with(&format!("#{number} ")))
+            .unwrap_or("")
+            .to_string();
+        if line.contains(&format!(" {status} ")) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "run #{number} never became {status}: {line}"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+const SLEEPER: &str = "return { steps = { { name = \"sleep\", run = { \"sh\", \"-c\", \"sleep 100\" } } }, always = function(ctx) log(\"always \" .. ctx.status) end }\n";
+
+#[test]
+fn cancelling_a_queued_run_marks_it_cancelled_and_it_never_starts() {
+    let (root, url) = setup("cancel_queued", SLEEPER);
+    let data = root.join("data");
+    assert!(
+        dev(&data, &["create-job", "game", "--repo", &url])
+            .status
+            .success()
+    );
+    let number = queue(&data, "game");
+    let run_id = number;
+    assert!(
+        dev(&data, &["cancel", &run_id.to_string()])
+            .status
+            .success()
+    );
+
+    let daemon = Daemon::start(&data);
+    wait_for_status(&data, "game", number, "cancelled");
+    assert!(
+        !data.join("jobs/1/runs/1.log").exists(),
+        "a cancelled queued run never starts"
+    );
+    drop(daemon);
+}
+
+#[test]
+fn cancelling_a_running_run_ends_it_cancelled_and_always_still_runs() {
+    // A duration no other test uses, so the process check below sees only this run.
+    let (root, url) = setup("cancel_running", &SLEEPER.replace("sleep 100", "sleep 317"));
+    let data = root.join("data");
+    assert!(
+        dev(&data, &["create-job", "game", "--repo", &url])
+            .status
+            .success()
+    );
+    let daemon = Daemon::start(&data);
+
+    let number = queue(&data, "game");
+    wait_for_status(&data, "game", number, "running");
+    thread::sleep(Duration::from_millis(500));
+    let started = Instant::now();
+    assert!(
+        dev(&data, &["cancel", &number.to_string()])
+            .status
+            .success()
+    );
+    wait_for_status(&data, "game", number, "cancelled");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(run_log(&data, 1, number).contains("always cancelled"));
+    // The status is written once the job process has exited, and its children are reaped a moment
+    // later, so give them a few seconds before calling anything left behind.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let left = Command::new("pgrep")
+            .args(["-f", "sleep 317"])
+            .output()
+            .unwrap();
+        if left.stdout.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "processes left behind: {}",
+            String::from_utf8_lossy(&left.stdout)
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+    drop(daemon);
+}
+
+#[test]
+fn cancelling_one_of_two_runs_leaves_the_other_running() {
+    let (root, url) = setup("cancel_one_of_two", SLEEPER);
+    let data = root.join("data");
+    let quick = "return { steps = { { name = \"quick\", run = { \"sleep\", \"2\" } } } }\n";
+    let work = root.join("work");
+    fs::write(work.join("tide.lua"), quick).unwrap();
+    git(&work, &["commit", "-q", "-am", "quick"]);
+    git(
+        &work,
+        &[
+            "push",
+            "-q",
+            &bare_path(&root).display().to_string(),
+            "main",
+        ],
+    );
+    assert!(
+        dev(&data, &["create-job", "slow", "--repo", &url])
+            .status
+            .success()
+    );
+    assert!(
+        dev(&data, &["create-job", "quick", "--repo", &url])
+            .status
+            .success()
+    );
+    let daemon = Daemon::start(&data);
+
+    let slow = queue(&data, "slow");
+    let other = queue(&data, "quick");
+    wait_for_status(&data, "slow", slow, "running");
+    wait_for_status(&data, "quick", other, "running");
+    assert!(dev(&data, &["cancel", &slow.to_string()]).status.success());
+    wait_for_status(&data, "slow", slow, "cancelled");
+    wait_for_status(&data, "quick", other, "passed");
+    drop(daemon);
+}
+
+#[test]
+fn cancelling_a_finished_run_is_refused_and_changes_nothing() {
+    let (root, url) = setup(
+        "cancel_finished",
+        "return { steps = { { name = \"a\", run = { \"true\" } } } }\n",
+    );
+    let data = root.join("data");
+    assert!(
+        dev(&data, &["create-job", "game", "--repo", &url])
+            .status
+            .success()
+    );
+    let daemon = Daemon::start(&data);
+    let number = queue(&data, "game");
+    wait_for_run(&data, "game", number);
+
+    let out = dev(&data, &["cancel", &number.to_string()]);
+    assert!(!out.status.success());
+    assert!(
+        text(&out).contains("already finished (passed)"),
+        "{}",
+        text(&out)
+    );
+    wait_for_status(&data, "game", number, "passed");
+    drop(daemon);
+}

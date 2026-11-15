@@ -76,12 +76,18 @@ pub async fn queued(pool: &SqlitePool) -> Result<Vec<(i64, i64)>> {
     Ok(rows.into_iter().map(|row| (row.id, row.job_id)).collect())
 }
 
-/// The runs in progress, as (run ID, job ID).
-pub async fn running(pool: &SqlitePool) -> Result<Vec<(i64, i64)>> {
-    let rows = sqlx::query!("SELECT id, job_id FROM runs WHERE status = 'running'")
-        .fetch_all(pool)
-        .await?;
-    Ok(rows.into_iter().map(|row| (row.id, row.job_id)).collect())
+/// The runs in progress, as (run ID, job ID, whether a cancel was asked for).
+pub async fn running(pool: &SqlitePool) -> Result<Vec<(i64, i64, bool)>> {
+    let rows = sqlx::query!(
+        "SELECT id, job_id, cancel_requested AS \"cancel_requested: bool\" FROM runs
+         WHERE status = 'running'"
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.id, row.job_id, row.cancel_requested))
+        .collect())
 }
 
 /// Marks a queued run as running, so only one dispatcher pass starts it. Returns the job, the run
@@ -279,4 +285,31 @@ pub async fn enqueue_scheduled(pool: &SqlitePool, job_id: i64, cap: i64) -> Resu
     .await?;
     tx.commit().await?;
     Ok((number, !full))
+}
+
+/// The status of a run, or nothing if there is no such run.
+pub async fn status(pool: &SqlitePool, run_id: i64) -> Result<Option<String>> {
+    let status = sqlx::query_scalar!("SELECT status FROM runs WHERE id = ?", run_id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(status)
+}
+
+pub async fn request_cancel(pool: &SqlitePool, run_id: i64) -> Result<()> {
+    sqlx::query!("UPDATE runs SET cancel_requested = 1 WHERE id = ?", run_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Marks queued runs that were asked to cancel as cancelled, so they never start.
+pub async fn cancel_queued(pool: &SqlitePool) -> Result<()> {
+    sqlx::query!(
+        "UPDATE runs SET status = 'cancelled', finished_at = ?
+         WHERE status = 'queued' AND cancel_requested = 1",
+        now()
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
 }

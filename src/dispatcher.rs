@@ -1,6 +1,7 @@
 //! Starts queued runs (design §7.2). The queue is the runs with status `queued` in the database,
 //! so it survives restarts. Each started run gets its own blocking thread.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,8 +21,27 @@ const POLL_EVERY: Duration = Duration::from_secs(1);
 pub async fn run(pool: SqlitePool, data_dir: PathBuf) {
     let handle = Handle::current();
     let mut tick = tokio::time::interval(POLL_EVERY);
+    // The cancel signal of each run this dispatcher started, while it may still be running.
+    let mut cancels: HashMap<i64, Arc<Cancel>> = HashMap::new();
     loop {
         tick.tick().await;
+        if let Err(e) = runs::cancel_queued(&pool).await {
+            eprintln!("cannot cancel queued runs: {e}");
+        }
+        let running = match runs::running(&pool).await {
+            Ok(running) => running,
+            Err(e) => {
+                eprintln!("cannot read the running runs: {e}");
+                continue;
+            }
+        };
+        for (run_id, _, _) in running.iter().filter(|(_, _, cancel)| *cancel) {
+            if let Some(cancel) = cancels.get(run_id).filter(|c| !c.requested()) {
+                cancel.request();
+            }
+        }
+        cancels.retain(|run_id, _| running.iter().any(|(id, _, _)| id == run_id));
+
         let (mut slots, mut busy, queued) = match plan(&pool).await {
             Ok(plan) => plan,
             Err(e) => {
@@ -56,6 +76,7 @@ pub async fn run(pool: SqlitePool, data_dir: PathBuf) {
             };
             let (pool, handle, data_dir) = (pool.clone(), handle.clone(), data_dir.clone());
             let cancel = Arc::new(Cancel::default());
+            cancels.insert(run_id, Arc::clone(&cancel));
             tokio::task::spawn_blocking(move || {
                 lifecycle::execute(&pool, &handle, &data_dir, &claimed, cancel);
             });
@@ -71,6 +92,6 @@ async fn plan(pool: &SqlitePool) -> db::Result<(usize, Vec<i64>, Vec<(i64, i64)>
     let slots = usize::try_from(limit)
         .unwrap_or(0)
         .saturating_sub(running.len());
-    let busy = running.iter().map(|(_, job_id)| *job_id).collect();
+    let busy = running.iter().map(|(_, job_id, _)| *job_id).collect();
     Ok((slots, busy, runs::queued(pool).await?))
 }

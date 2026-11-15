@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE runs SET status = 'cancelled', finished_at = ?\n         WHERE status = 'queued' AND cancel_requested = 1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "043900cef666d9d9cdb10996f206a168e880f3cc919260da1a1b05eaa07527ee"
+}

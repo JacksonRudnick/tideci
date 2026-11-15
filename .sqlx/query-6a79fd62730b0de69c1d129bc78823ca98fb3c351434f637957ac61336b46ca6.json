@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id, job_id FROM runs WHERE status = 'running'",
+  "query": "SELECT id, job_id, cancel_requested AS \"cancel_requested: bool\" FROM runs\n         WHERE status = 'running'",
   "describe": {
     "columns": [
       {
@@ -24,6 +24,17 @@
             "name": "job_id"
           }
         }
+      },
+      {
+        "name": "cancel_requested: bool",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "cancel_requested"
+          }
+        }
       }
     ],
     "parameters": {
@@ -31,8 +42,9 @@
     },
     "nullable": [
       false,
+      false,
       false
     ]
   },
-  "hash": "c25e6f1b904e00537199e9bfe1ef7a569451cf363affd2095bd0f408d6559274"
+  "hash": "6a79fd62730b0de69c1d129bc78823ca98fb3c351434f637957ac61336b46ca6"
 }

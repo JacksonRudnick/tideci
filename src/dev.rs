@@ -54,6 +54,8 @@ pub enum DevCommand {
     },
     /// List folders and jobs as a tree
     ListJobs,
+    /// Cancel a queued or running run by its global ID
+    Cancel { run_id: i64 },
     /// Set a database setting, such as max_concurrent
     Set { key: String, value: String },
     /// Queue a manual run of a job, by its UI path
@@ -145,6 +147,19 @@ pub fn run(command: DevCommand) -> Result<(), Box<dyn Error>> {
                 let jobs = jobs::jobs(&pool).await?;
                 print!("{}", tree(&folders, &jobs));
             }
+            DevCommand::Cancel { run_id } => match runs::status(&pool, run_id).await? {
+                None => return Err(format!("no run with ID {run_id}").into()),
+                Some(status) if status == "queued" || status == "running" => {
+                    runs::request_cancel(&pool, run_id).await?;
+                    println!("cancel requested for run {run_id}");
+                }
+                Some(status) => {
+                    return Err(format!(
+                        "run {run_id} already finished ({status}), nothing to cancel"
+                    )
+                    .into());
+                }
+            },
             DevCommand::Set { key, value } => match key.as_str() {
                 "max_concurrent" => {
                     let limit: i64 = value
