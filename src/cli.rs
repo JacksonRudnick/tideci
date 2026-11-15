@@ -1,32 +1,30 @@
-use clap::Parser;
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "tide", version = "0.1.0", about = "A simple CLI for TideCI")]
+#[command(name = "tide", version, about = "A simple CLI for TideCI")]
 struct Args {
-	command: String,
+    #[command(subcommand)]
+    command: Command,
+}
 
-	#[arg(value_name = "INPUT")]
-	input: String,
+#[derive(Subcommand)]
+enum Command {
+    /// Run a job file
+    Run {
+        /// Path to the job file
+        file: PathBuf,
+    },
+    /// Start the server
+    Serve,
 }
 
 pub fn run() {
-	let args = Args::parse();
+    let args = Args::parse();
 
-	match args.command.as_str() {
-		"run" => {
-			if args.input.is_empty() {
-				// Handle the case where the input file is not provided
-			} else {
-				// Handle the "run" command with the provided input file
-				println!("Run with file: {}", args.input);
-			}
-		}
-		"serve" => {
-			// Handle the "serve" command here
-			println!("Serve with no file");
-		}
-		_ => {
-			// Handle unknown commands here
-		}
-	}
+    match args.command {
+        Command::Run { file } => println!("Run with file: {}", file.display()),
+        Command::Serve => println!("Serve"),
+    }
 }
