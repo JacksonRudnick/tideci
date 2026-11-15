@@ -103,6 +103,12 @@ fn each_kind_of_mistake_gets_a_readable_message() {
             "bad_params",
             "params.retries: must be a string or required()",
         ),
+        ("unknown_placeholder", "steps[1] (a): unknown param `nope`"),
+        ("unknown_placeholder", "steps[1] (a): unknown param `nada`"),
+        (
+            "unterminated_placeholder",
+            "steps[1] (a): `{{` is never closed",
+        ),
         ("bad_always", "always: must be a function"),
         ("missing_steps", "missing required key `steps`"),
         ("not_a_table", "job file must return a table"),
@@ -136,4 +142,27 @@ fn errors_come_out_in_a_stable_order() {
     let err = check_errors("unknown_keys");
     let at = |key: &str| err.find(&format!("unknown key `{key}`")).unwrap();
     assert!(at("alpha") < at("mid") && at("mid") < at("zeta"), "{err:?}");
+}
+
+#[test]
+fn check_shows_placeholders_inside_arguments() {
+    let out = tide(&["run", "--check", "tests/fixtures/placeholders.lua"]);
+    assert!(out.status.success());
+    assert!(
+        stdout(&out).contains("1. build: make OUT={{out_dir}} -m {{msg}} {{msg}}-{{out_dir}}!\n")
+    );
+}
+
+#[test]
+fn a_declared_param_with_a_bad_value_is_not_reported_as_unknown() {
+    let err = check_errors("bad_param_used");
+    assert!(err.contains("params.retries"), "{err:?}");
+    assert!(!err.contains("unknown param"), "{err:?}");
+}
+
+#[test]
+fn a_broken_params_table_does_not_make_every_placeholder_unknown() {
+    let err = check_errors("broken_params_used");
+    assert!(err.contains("params: must be a table"), "{err:?}");
+    assert!(!err.contains("unknown param"), "{err:?}");
 }
