@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT r.id, r.number, r.status, r.trigger_type, v.commit_sha AS \"commit_sha?\",\n            r.failed_step, r.error, r.queued_at, r.started_at, r.finished_at\n         FROM runs r LEFT JOIN job_file_versions v ON v.id = r.version_id\n         WHERE r.job_id = ? ORDER BY r.number",
+  "query": "SELECT r.id, r.number, r.status, r.trigger_type, v.commit_sha AS \"commit_sha?\",\n            r.failed_step, r.error, r.fetch_warning, r.queued_at, r.started_at, r.finished_at\n         FROM runs r LEFT JOIN job_file_versions v ON v.id = r.version_id\n         WHERE r.job_id = ? ORDER BY r.number",
   "describe": {
     "columns": [
       {
@@ -81,8 +81,19 @@
         }
       },
       {
-        "name": "queued_at",
+        "name": "fetch_warning",
         "ordinal": 7,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "fetch_warning"
+          }
+        }
+      },
+      {
+        "name": "queued_at",
+        "ordinal": 8,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -93,7 +104,7 @@
       },
       {
         "name": "started_at",
-        "ordinal": 8,
+        "ordinal": 9,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -104,7 +115,7 @@
       },
       {
         "name": "finished_at",
-        "ordinal": 9,
+        "ordinal": 10,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -125,10 +136,11 @@
       true,
       true,
       true,
+      true,
       false,
       true,
       true
     ]
   },
-  "hash": "656fab305909a2f78e6f4a9591fb6bb8f3bba01f8ab959cd0d05e90d5bbec73c"
+  "hash": "800eade5498f46b5887fedb17bd3ee3bfc2bba6bf0df68443bef3ce448f1d481"
 }

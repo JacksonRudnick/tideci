@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "UPDATE runs SET status = 'running', started_at = ?\n         WHERE id = ? AND status = 'queued' RETURNING job_id, number",
+  "query": "UPDATE runs SET status = 'running', started_at = ?\n         WHERE id = ? AND status = 'queued' RETURNING job_id, number, trigger_detail",
   "describe": {
     "columns": [
       {
@@ -24,6 +24,17 @@
             "name": "number"
           }
         }
+      },
+      {
+        "name": "trigger_detail",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "trigger_detail"
+          }
+        }
       }
     ],
     "parameters": {
@@ -31,8 +42,9 @@
     },
     "nullable": [
       false,
-      false
+      false,
+      true
     ]
   },
-  "hash": "6ae14b41eb181b131a9af8d2b43245e7f0be4a38830d6fc11de9bae6bc4de728"
+  "hash": "3a3bd4249df8eb4126071c4cdc57badb42d52f3939b8d2f6d4bb888dd12d9fb4"
 }

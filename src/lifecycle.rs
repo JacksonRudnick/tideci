@@ -11,7 +11,7 @@ use tokio::runtime::Handle;
 
 use crate::db::jobs::{self, JobRow};
 use crate::db::runs;
-use crate::git;
+use crate::git::{self, Fetched};
 use crate::loader::{self, JobFile};
 use crate::log::RunLog;
 use crate::params::merge_params;
@@ -24,6 +24,8 @@ pub struct Claimed {
     pub run_id: i64,
     pub job_id: i64,
     pub number: i64,
+    /// The commit a one-off run asked for, if any.
+    pub version: Option<String>,
 }
 
 /// Runs a claimed run to its final status and records it. Anything that stops the run before its
@@ -65,8 +67,6 @@ fn open_log(job_dir: &Path, number: i64) -> std::io::Result<File> {
     File::create(runs.join(format!("{number}.log")))
 }
 
-/// The steps of the lifecycle, from the fetch to the last `always`. Returns the outcome and the
-/// error that explains it, if any.
 fn run_job(
     pool: &SqlitePool,
     handle: &Handle,
@@ -83,19 +83,56 @@ fn run_job(
         Err(e) => return (Outcome::Failed, Some(e.to_string())),
     };
 
-    let fetched = match git::fetch(job_dir, &job.repo_url, &job.branch, &job.file_path) {
-        Ok(fetched) => fetched,
-        Err(e) => return fail(log, Outcome::Failed, e),
-    };
-    let version = match handle.block_on(jobs::record_version(
-        pool,
-        job.id,
-        &fetched.commit,
-        &fetched.hash,
-        &fetched.content,
-    )) {
-        Ok(version) => version,
-        Err(e) => return fail(log, Outcome::Failed, e.to_string()),
+    // A one-off run's commit wins over the pin, and either wins over the branch tip.
+    let wanted = run.version.clone().or_else(|| job.pinned_commit.clone());
+    let (fetched, version) = match git::fetch(
+        job_dir,
+        &job.repo_url,
+        &job.branch,
+        &job.file_path,
+        wanted.as_deref(),
+    ) {
+        Ok(fetched) => match handle.block_on(jobs::record_version(
+            pool,
+            job.id,
+            &fetched.commit,
+            &fetched.hash,
+            &fetched.content,
+        )) {
+            Ok(version) => (fetched, version),
+            Err(e) => return fail(log, Outcome::Failed, e.to_string()),
+        },
+        Err(e) => {
+            // Fall back to the saved copy. The warning goes at the top of the log and on the run.
+            let saved = match handle.block_on(jobs::saved_version(pool, job.id, wanted.as_deref()))
+            {
+                Ok(saved) => saved,
+                Err(db) => return fail(log, Outcome::Failed, db.to_string()),
+            };
+            let Some(saved) = saved else {
+                let target = wanted.map_or_else(
+                    || "saved copy of the job file".to_string(),
+                    |commit| format!("saved copy of commit {commit}"),
+                );
+                return fail(
+                    log,
+                    Outcome::Failed,
+                    format!("the fetch failed and there is no {target}: {e}"),
+                );
+            };
+            let warning = format!(
+                "fetch failed, using the saved copy at {}: {e}",
+                saved.commit_sha
+            );
+            log.print_past_cap(&warning);
+            let _ = handle.block_on(runs::set_fetch_warning(pool, run.run_id, &warning));
+            let fetched = Fetched {
+                commit: saved.commit_sha,
+                content: saved.content,
+                hash: saved.content_hash,
+            };
+            (fetched, saved.id)
+        }
     };
     let _ = handle.block_on(runs::set_version(pool, run.run_id, version));
     // The cache the UI and the workspace browser read; the version above is the source of truth.

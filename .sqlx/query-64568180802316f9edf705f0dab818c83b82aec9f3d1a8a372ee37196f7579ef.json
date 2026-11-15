@@ -1,0 +1,62 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT v.id, v.commit_sha, v.content_hash, v.content\n                 FROM jobs j JOIN job_file_versions v ON v.id = j.current_version_id\n                 WHERE j.id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "job_file_versions",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "commit_sha",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "job_file_versions",
+            "name": "commit_sha"
+          }
+        }
+      },
+      {
+        "name": "content_hash",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "job_file_versions",
+            "name": "content_hash"
+          }
+        }
+      },
+      {
+        "name": "content",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "job_file_versions",
+            "name": "content"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "64568180802316f9edf705f0dab818c83b82aec9f3d1a8a372ee37196f7579ef"
+}

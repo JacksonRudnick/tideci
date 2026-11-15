@@ -40,7 +40,14 @@ pub enum DevCommand {
     /// List folders and jobs as a tree
     ListJobs,
     /// Queue a manual run of a job, by its UI path
-    Run { path: String },
+    Run {
+        path: String,
+        /// Run this commit once, instead of the job's pinned or newest version
+        #[arg(long, value_name = "COMMIT")]
+        version: Option<String>,
+    },
+    /// List the saved versions of a job's file
+    ListVersions { path: String },
     /// List a job's runs, oldest first
     ListRuns { path: String },
     /// Show one run of a job by its number, with its steps
@@ -79,10 +86,25 @@ pub fn run(command: DevCommand) -> Result<(), Box<dyn Error>> {
                 let jobs = jobs::jobs(&pool).await?;
                 print!("{}", tree(&folders, &jobs));
             }
-            DevCommand::Run { path } => {
+            DevCommand::Run { path, version } => {
                 let job_id = job_id_at(&pool, &path).await?;
-                let (run_id, number) = runs::enqueue(&pool, job_id).await?;
+                let (run_id, number) = runs::enqueue(&pool, job_id, version.as_deref()).await?;
                 println!("queued run #{number} of {path} (run {run_id})");
+            }
+            DevCommand::ListVersions { path } => {
+                let job_id = job_id_at(&pool, &path).await?;
+                for version in jobs::versions(&pool, job_id).await? {
+                    println!(
+                        "v{} {} {} fetched {}",
+                        version.id,
+                        version.commit_sha,
+                        version
+                            .content_hash
+                            .get(..8)
+                            .unwrap_or(&version.content_hash),
+                        utc_timestamp(version.fetched_at as u64)
+                    );
+                }
             }
             DevCommand::ListRuns { path } => {
                 let job_id = job_id_at(&pool, &path).await?;
@@ -187,6 +209,9 @@ fn describe(run: &RunRow) -> String {
     }
     if let Some(step) = &run.failed_step {
         line.push_str(&format!(" failed step `{step}`"));
+    }
+    if let Some(warning) = &run.fetch_warning {
+        line.push_str(&format!(" warning: {warning}"));
     }
     if let Some(error) = &run.error {
         line.push_str(&format!(" error: {error}"));

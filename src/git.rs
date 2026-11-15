@@ -13,20 +13,45 @@ pub struct Fetched {
     pub hash: String,
 }
 
-/// Clones the branch's tip into the job's `.gitcache` and reads the job file from it.
-// shortcut: a shallow clone of the whole branch on every run, which downloads the whole repo;
-// upgrade to a sparse partial clone that only fetches the job file (§5.2, next ticket).
-pub fn fetch(job_dir: &Path, repo: &str, branch: &str, file_path: &str) -> Result<Fetched, String> {
+/// Fetches the job file at `commit`, or at the branch tip when there is none. The clone is partial
+/// and sparse, so only the job file's blob is downloaded (§5.2). It is made fresh on every fetch,
+/// which is simpler than keeping it up to date.
+// shortcut: re-clones the repo's history on every fetch, which can be slow on a big repo; upgrade
+// to keeping `.gitcache` and fetching into it when a repo's history gets large.
+pub fn fetch(
+    job_dir: &Path,
+    repo: &str,
+    branch: &str,
+    file_path: &str,
+    commit: Option<&str>,
+) -> Result<Fetched, String> {
     let cache = job_dir.join(".gitcache");
     let _ = fs::remove_dir_all(&cache);
     let cache = cache.display().to_string();
     git(&[
-        "clone", "--quiet", "--depth", "1", "--branch", branch, repo, &cache,
+        "clone",
+        "--quiet",
+        "--filter=blob:none",
+        "--sparse",
+        "--no-checkout",
+        "--branch",
+        branch,
+        repo,
+        &cache,
     ])?;
-    let commit = git(&["-C", &cache, "rev-parse", "HEAD"])?
+    git(&[
+        "-C",
+        &cache,
+        "sparse-checkout",
+        "set",
+        "--no-cone",
+        file_path,
+    ])?;
+    let rev = format!("{}^{{commit}}", commit.unwrap_or("HEAD"));
+    let commit = git(&["-C", &cache, "rev-parse", "--verify", &rev])?
         .trim()
         .to_string();
-    let content = fs::read_to_string(Path::new(&cache).join(file_path))
+    let content = git(&["-C", &cache, "show", &format!("{commit}:{file_path}")])
         .map_err(|e| format!("cannot read `{file_path}` at {commit}: {e}"))?;
     let hash: String = Sha256::digest(content.as_bytes())
         .iter()

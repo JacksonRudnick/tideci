@@ -13,6 +13,7 @@ pub struct RunRow {
     pub commit_sha: Option<String>,
     pub failed_step: Option<String>,
     pub error: Option<String>,
+    pub fetch_warning: Option<String>,
     pub queued_at: i64,
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
@@ -27,9 +28,10 @@ pub struct StepRow {
     pub finished_at: Option<i64>,
 }
 
-/// Queues a manual run of a job, numbering it from the job's own counter. Returns its ID and
-/// number.
-pub async fn enqueue(pool: &SqlitePool, job_id: i64) -> Result<(i64, i64)> {
+/// Queues a run of a job, numbering it from the job's own counter. `version` is a commit to run
+/// once, instead of the job's current one. Returns the run's ID and number.
+pub async fn enqueue(pool: &SqlitePool, job_id: i64, version: Option<&str>) -> Result<(i64, i64)> {
+    let detail = version.map(|commit| serde_json::json!({ "version": commit }).to_string());
     let mut tx = pool.begin().await?;
     let number = sqlx::query_scalar!(
         "UPDATE jobs SET next_run_number = next_run_number + 1 WHERE id = ?
@@ -39,10 +41,11 @@ pub async fn enqueue(pool: &SqlitePool, job_id: i64) -> Result<(i64, i64)> {
     .fetch_one(&mut *tx)
     .await?;
     let id = sqlx::query_scalar!(
-        "INSERT INTO runs (job_id, number, status, trigger_type, queued_at)
-         VALUES (?, ?, 'queued', 'manual', ?) RETURNING id AS \"id!\"",
+        "INSERT INTO runs (job_id, number, status, trigger_type, trigger_detail, queued_at)
+         VALUES (?, ?, 'queued', 'manual', ?, ?) RETURNING id AS \"id!\"",
         job_id,
         number,
+        detail,
         now()
     )
     .fetch_one(&mut *tx)
@@ -67,25 +70,32 @@ pub async fn busy_jobs(pool: &SqlitePool) -> Result<Vec<i64>> {
     Ok(ids)
 }
 
-/// Marks a queued run as running, so only one dispatcher pass starts it. Returns the job and run
-/// number, or nothing if the run was no longer queued.
-pub async fn claim(pool: &SqlitePool, run_id: i64) -> Result<Option<(i64, i64)>> {
+/// Marks a queued run as running, so only one dispatcher pass starts it. Returns the job, its run
+/// number and the commit the run asked for, or nothing if the run was no longer queued.
+pub async fn claim(pool: &SqlitePool, run_id: i64) -> Result<Option<(i64, i64, Option<String>)>> {
     let claimed = sqlx::query!(
         "UPDATE runs SET status = 'running', started_at = ?
-         WHERE id = ? AND status = 'queued' RETURNING job_id, number",
+         WHERE id = ? AND status = 'queued' RETURNING job_id, number, trigger_detail",
         now(),
         run_id
     )
     .fetch_optional(pool)
     .await?;
-    Ok(claimed.map(|row| (row.job_id, row.number)))
+    Ok(claimed.map(|row| {
+        let version = row
+            .trigger_detail
+            .as_deref()
+            .and_then(|detail| serde_json::from_str::<serde_json::Value>(detail).ok())
+            .and_then(|detail| detail["version"].as_str().map(str::to_string));
+        (row.job_id, row.number, version)
+    }))
 }
 
 pub async fn list(pool: &SqlitePool, job_id: i64) -> Result<Vec<RunRow>> {
     let rows = sqlx::query_as!(
         RunRow,
         "SELECT r.id, r.number, r.status, r.trigger_type, v.commit_sha AS \"commit_sha?\",
-            r.failed_step, r.error, r.queued_at, r.started_at, r.finished_at
+            r.failed_step, r.error, r.fetch_warning, r.queued_at, r.started_at, r.finished_at
          FROM runs r LEFT JOIN job_file_versions v ON v.id = r.version_id
          WHERE r.job_id = ? ORDER BY r.number",
         job_id
@@ -156,6 +166,18 @@ pub async fn set_failed_step(pool: &SqlitePool, run_id: i64, name: &str) -> Resu
     sqlx::query!("UPDATE runs SET failed_step = ? WHERE id = ?", name, run_id)
         .execute(pool)
         .await?;
+    Ok(())
+}
+
+/// Records that the job file came from a saved copy because the fetch failed.
+pub async fn set_fetch_warning(pool: &SqlitePool, run_id: i64, warning: &str) -> Result<()> {
+    sqlx::query!(
+        "UPDATE runs SET fetch_warning = ? WHERE id = ?",
+        warning,
+        run_id
+    )
+    .execute(pool)
+    .await?;
     Ok(())
 }
 

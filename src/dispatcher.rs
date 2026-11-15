@@ -33,12 +33,13 @@ pub async fn run(pool: SqlitePool, data_dir: PathBuf) {
                 continue;
             }
             let claimed = match runs::claim(&pool, run_id).await {
-                Ok(Some((job_id, number))) => {
+                Ok(Some((job_id, number, version))) => {
                     busy.push(job_id);
                     Claimed {
                         run_id,
                         job_id,
                         number,
+                        version,
                     }
                 }
                 Ok(None) => continue,

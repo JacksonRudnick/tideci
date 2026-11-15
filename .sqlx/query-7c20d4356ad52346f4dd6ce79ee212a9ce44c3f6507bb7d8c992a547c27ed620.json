@@ -1,0 +1,62 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id, commit_sha, content_hash, fetched_at FROM job_file_versions\n         WHERE job_id = ? ORDER BY id",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "job_file_versions",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "commit_sha",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "job_file_versions",
+            "name": "commit_sha"
+          }
+        }
+      },
+      {
+        "name": "content_hash",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "job_file_versions",
+            "name": "content_hash"
+          }
+        }
+      },
+      {
+        "name": "fetched_at",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "job_file_versions",
+            "name": "fetched_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "7c20d4356ad52346f4dd6ce79ee212a9ce44c3f6507bb7d8c992a547c27ed620"
+}

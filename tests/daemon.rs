@@ -49,6 +49,11 @@ fn setup(test: &str, job: &str) -> (PathBuf, String) {
     git(&work, &["commit", "-q", "-m", "job"]);
     let bare = root.join("repo.git");
     git(&root, &["clone", "-q", "--bare", "work", "repo.git"]);
+    // Filters only apply when the server allows them, as GitHub does.
+    git(
+        &bare_path(&root),
+        &["config", "uploadpack.allowFilter", "true"],
+    );
     (root.clone(), format!("file://{}", bare.display()))
 }
 
@@ -293,5 +298,269 @@ fn a_missing_required_param_fails_and_names_it() {
     let line = wait_for_run(&data, "game", number);
     assert!(line.contains(" failed "), "{line}");
     assert!(line.contains("missing required param `api_key`"), "{line}");
+    drop(daemon);
+}
+
+fn bare_path(root: &Path) -> PathBuf {
+    root.join("repo.git")
+}
+
+/// Commits `content` to `file` in the work repo, pushes it, and returns the new commit.
+fn push(root: &Path, file: &str, content: &[u8]) -> String {
+    let work = root.join("work");
+    fs::write(work.join(file), content).unwrap();
+    git(&work, &["add", file]);
+    git(&work, &["commit", "-q", "-m", file]);
+    git(
+        &work,
+        &["push", "-q", &bare_path(root).display().to_string(), "main"],
+    );
+    head(root)
+}
+
+fn head(root: &Path) -> String {
+    git(&root.join("work"), &["rev-parse", "HEAD"])
+        .trim()
+        .to_string()
+}
+
+/// Makes the repo unreachable, as if it were moved or deleted.
+fn repo_away(root: &Path) {
+    fs::rename(bare_path(root), root.join("repo.away")).unwrap();
+}
+
+fn log_of(data: &Path, job_id: i64, number: i64) -> String {
+    run_log(data, job_id, number)
+}
+
+#[test]
+fn the_job_clone_does_not_download_unrelated_blobs() {
+    let (root, url) = setup(
+        "partial_clone",
+        "return { steps = { { name = \"a\", run = { \"true\" } } } }\n",
+    );
+    push(&root, "big.bin", &vec![7u8; 2 * 1024 * 1024]);
+    let data = root.join("data");
+    assert!(
+        dev(&data, &["create-job", "game", "--repo", &url])
+            .status
+            .success()
+    );
+    let daemon = Daemon::start(&data);
+
+    let number = queue(&data, "game");
+    assert!(wait_for_run(&data, "game", number).contains(" passed "));
+    let size = dir_size(&data.join("jobs/1/.gitcache"));
+    assert!(size < 512 * 1024, "the clone holds {size} bytes");
+    drop(daemon);
+}
+
+fn dir_size(path: &Path) -> u64 {
+    fs::read_dir(path).map_or(0, |entries| {
+        entries
+            .flatten()
+            .map(|entry| {
+                let path = entry.path();
+                if path.is_dir() {
+                    dir_size(&path)
+                } else {
+                    entry.metadata().map_or(0, |m| m.len())
+                }
+            })
+            .sum()
+    })
+}
+
+#[test]
+fn a_file_unchanged_by_a_push_makes_no_new_version_and_a_change_does() {
+    let (root, url) = setup(
+        "versions",
+        "return { steps = { { name = \"a\", run = { \"true\" } } } }\n",
+    );
+    let data = root.join("data");
+    assert!(
+        dev(&data, &["create-job", "game", "--repo", &url])
+            .status
+            .success()
+    );
+    let daemon = Daemon::start(&data);
+
+    let first = queue(&data, "game");
+    wait_for_run(&data, "game", first);
+    push(&root, "README", b"unrelated\n");
+    let second = queue(&data, "game");
+    wait_for_run(&data, "game", second);
+    assert_eq!(
+        text(&dev(&data, &["list-versions", "game"]))
+            .lines()
+            .count(),
+        1
+    );
+
+    push(
+        &root,
+        "tide.lua",
+        b"return { steps = { { name = \"changed\", run = { \"true\" } } } }\n",
+    );
+    let third = queue(&data, "game");
+    wait_for_run(&data, "game", third);
+    assert_eq!(
+        text(&dev(&data, &["list-versions", "game"]))
+            .lines()
+            .count(),
+        2
+    );
+    assert!(
+        fs::read_to_string(data.join("jobs/1/job.lua"))
+            .unwrap()
+            .contains("changed")
+    );
+    drop(daemon);
+}
+
+#[test]
+fn a_pinned_job_ignores_newer_commits() {
+    let (root, url) = setup(
+        "pinned",
+        "return { steps = { { name = \"a\", run = function(ctx) log(ctx.git.commit) end } } }\n",
+    );
+    let pin = head(&root);
+    let data = root.join("data");
+    assert!(
+        dev(
+            &data,
+            &["create-job", "game", "--repo", &url, "--pin", &pin]
+        )
+        .status
+        .success()
+    );
+    push(&root, "tide.lua", b"return { steps = { { name = \"newer\", run = function(ctx) log(ctx.git.commit) end } } }\n");
+    let daemon = Daemon::start(&data);
+
+    let number = queue(&data, "game");
+    assert!(wait_for_run(&data, "game", number).contains(" passed "));
+    assert!(log_of(&data, 1, number).contains(&pin));
+    assert!(
+        !fs::read_to_string(data.join("jobs/1/job.lua"))
+            .unwrap()
+            .contains("newer")
+    );
+    drop(daemon);
+}
+
+#[test]
+fn a_one_off_version_runs_once_and_the_next_run_goes_back_to_the_newest() {
+    let (root, url) = setup(
+        "one_off",
+        "return { steps = { { name = \"a\", run = function(ctx) log(ctx.git.commit) end } } }\n",
+    );
+    let old = head(&root);
+    let data = root.join("data");
+    assert!(
+        dev(&data, &["create-job", "game", "--repo", &url])
+            .status
+            .success()
+    );
+    let newest = push(
+        &root,
+        "tide.lua",
+        b"return { steps = { { name = \"b\", run = function(ctx) log(ctx.git.commit) end } } }\n",
+    );
+    let daemon = Daemon::start(&data);
+
+    let one_off = text(&dev(&data, &["run", "game", "--version", &old]));
+    assert!(one_off.contains("queued run #1"), "{one_off}");
+    wait_for_run(&data, "game", 1);
+    assert!(log_of(&data, 1, 1).contains(&old));
+
+    let next = queue(&data, "game");
+    wait_for_run(&data, "game", next);
+    assert!(log_of(&data, 1, next).contains(&newest));
+    drop(daemon);
+}
+
+#[test]
+fn a_failed_fetch_runs_the_saved_copy_with_a_warning() {
+    let (root, url) = setup(
+        "fallback",
+        "return { steps = { { name = \"a\", run = { \"true\" } } } }\n",
+    );
+    let data = root.join("data");
+    assert!(
+        dev(&data, &["create-job", "game", "--repo", &url])
+            .status
+            .success()
+    );
+    let daemon = Daemon::start(&data);
+    let first = queue(&data, "game");
+    wait_for_run(&data, "game", first);
+
+    repo_away(&root);
+    let second = queue(&data, "game");
+    let line = wait_for_run(&data, "game", second);
+    assert!(line.contains(" passed "), "{line}");
+    assert!(line.contains("warning: fetch failed"), "{line}");
+    let log = log_of(&data, 1, second);
+    assert!(
+        log.lines()
+            .next()
+            .unwrap()
+            .contains("fetch failed, using the saved copy"),
+        "{log}"
+    );
+    drop(daemon);
+}
+
+#[test]
+fn a_pinned_job_with_no_saved_copy_fails_and_names_the_commit() {
+    let (root, url) = setup(
+        "pinned_missing",
+        "return { steps = { { name = \"a\", run = { \"true\" } } } }\n",
+    );
+    let pin = head(&root);
+    let data = root.join("data");
+    assert!(
+        dev(
+            &data,
+            &["create-job", "game", "--repo", &url, "--pin", &pin]
+        )
+        .status
+        .success()
+    );
+    repo_away(&root);
+    let daemon = Daemon::start(&data);
+
+    let number = queue(&data, "game");
+    let line = wait_for_run(&data, "game", number);
+    assert!(line.contains(" failed "), "{line}");
+    assert!(
+        line.contains(&format!("saved copy of commit {pin}")),
+        "{line}"
+    );
+    drop(daemon);
+}
+
+#[test]
+fn a_never_fetched_job_fails_clearly_when_its_repo_is_gone() {
+    let (root, url) = setup(
+        "never_fetched",
+        "return { steps = { { name = \"a\", run = { \"true\" } } } }\n",
+    );
+    let data = root.join("data");
+    assert!(
+        dev(&data, &["create-job", "game", "--repo", &url])
+            .status
+            .success()
+    );
+    repo_away(&root);
+    let daemon = Daemon::start(&data);
+
+    let number = queue(&data, "game");
+    let line = wait_for_run(&data, "game", number);
+    assert!(line.contains(" failed "), "{line}");
+    assert!(
+        line.contains("there is no saved copy of the job file"),
+        "{line}"
+    );
     drop(daemon);
 }

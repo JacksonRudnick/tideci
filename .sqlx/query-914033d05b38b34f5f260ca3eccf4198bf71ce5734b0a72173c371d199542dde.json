@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id, folder_id, name, repo_url, branch, file_path, timeout_secs\n         FROM jobs ORDER BY id",
+  "query": "SELECT id, folder_id, name, repo_url, branch, file_path, timeout_secs, pinned_commit\n         FROM jobs ORDER BY id",
   "describe": {
     "columns": [
       {
@@ -79,6 +79,17 @@
             "name": "timeout_secs"
           }
         }
+      },
+      {
+        "name": "pinned_commit",
+        "ordinal": 7,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "pinned_commit"
+          }
+        }
       }
     ],
     "parameters": {
@@ -91,8 +102,9 @@
       false,
       false,
       false,
-      false
+      false,
+      true
     ]
   },
-  "hash": "8360b5d2b07198fbe550a0dd07958b1079e4b7526573710a412345a4c2ba4b07"
+  "hash": "914033d05b38b34f5f260ca3eccf4198bf71ce5734b0a72173c371d199542dde"
 }

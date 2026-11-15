@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "INSERT INTO runs (job_id, number, status, trigger_type, queued_at)\n         VALUES (?, ?, 'queued', 'manual', ?) RETURNING id AS \"id!\"",
+  "query": "INSERT INTO runs (job_id, number, status, trigger_type, trigger_detail, queued_at)\n         VALUES (?, ?, 'queued', 'manual', ?, ?) RETURNING id AS \"id!\"",
   "describe": {
     "columns": [
       {
@@ -16,11 +16,11 @@
       }
     ],
     "parameters": {
-      "Right": 3
+      "Right": 4
     },
     "nullable": [
       null
     ]
   },
-  "hash": "2facca57d082cdd84d425a0348134606d639453eb133edd5d4ab1a814911c504"
+  "hash": "3fc1f93f1b649c401c30932786492835bfb6a7dfb047f70a3ef1d2c2d5ca6be3"
 }

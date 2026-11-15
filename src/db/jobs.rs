@@ -29,6 +29,7 @@ pub struct JobRow {
     pub branch: String,
     pub file_path: String,
     pub timeout_secs: i64,
+    pub pinned_commit: Option<String>,
 }
 
 /// Creates the job at `path` (like `sites/blog/game`), making any folders on the way that do not
@@ -129,7 +130,7 @@ pub async fn folders(pool: &SqlitePool) -> Result<Vec<FolderRow>> {
 pub async fn jobs(pool: &SqlitePool) -> Result<Vec<JobRow>> {
     let rows = sqlx::query_as!(
         JobRow,
-        "SELECT id, folder_id, name, repo_url, branch, file_path, timeout_secs
+        "SELECT id, folder_id, name, repo_url, branch, file_path, timeout_secs, pinned_commit
          FROM jobs ORDER BY id"
     )
     .fetch_all(pool)
@@ -230,4 +231,66 @@ pub async fn set_config_error(pool: &SqlitePool, job_id: i64, error: Option<&str
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// A job file version saved earlier, to fall back on when the fetch fails.
+pub struct SavedVersion {
+    pub id: i64,
+    pub commit_sha: String,
+    pub content_hash: String,
+    pub content: String,
+}
+
+/// The saved copy of the job file at `commit`, or of the job's current version when there is no
+/// commit.
+pub async fn saved_version(
+    pool: &SqlitePool,
+    job_id: i64,
+    commit: Option<&str>,
+) -> Result<Option<SavedVersion>> {
+    let saved = match commit {
+        Some(commit) => {
+            sqlx::query_as!(
+                SavedVersion,
+                "SELECT id, commit_sha, content_hash, content FROM job_file_versions
+                 WHERE job_id = ? AND commit_sha = ? ORDER BY id DESC LIMIT 1",
+                job_id,
+                commit
+            )
+            .fetch_optional(pool)
+            .await?
+        }
+        None => {
+            sqlx::query_as!(
+                SavedVersion,
+                "SELECT v.id, v.commit_sha, v.content_hash, v.content
+                 FROM jobs j JOIN job_file_versions v ON v.id = j.current_version_id
+                 WHERE j.id = ?",
+                job_id
+            )
+            .fetch_optional(pool)
+            .await?
+        }
+    };
+    Ok(saved)
+}
+
+#[derive(Debug)]
+pub struct VersionRow {
+    pub id: i64,
+    pub commit_sha: String,
+    pub content_hash: String,
+    pub fetched_at: i64,
+}
+
+pub async fn versions(pool: &SqlitePool, job_id: i64) -> Result<Vec<VersionRow>> {
+    let rows = sqlx::query_as!(
+        VersionRow,
+        "SELECT id, commit_sha, content_hash, fetched_at FROM job_file_versions
+         WHERE job_id = ? ORDER BY id",
+        job_id
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
 }
