@@ -444,3 +444,90 @@ fn output_past_the_log_cap_gets_one_marker_and_the_run_still_finishes() {
     assert_eq!(log.matches("log truncated").count(), 1, "{}", log.len());
     assert!(log.ends_with(" status: passed\n"));
 }
+
+#[test]
+fn a_step_past_the_timeout_ends_as_timed_out_and_always_still_runs() {
+    let start = std::time::Instant::now();
+    let out = tide(&[
+        "run",
+        "--timeout",
+        "1",
+        "tests/fixtures/sleep_with_cleanup.lua",
+    ]);
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    assert!(start.elapsed() < std::time::Duration::from_secs(20));
+    let log = stdout(&out);
+    assert!(log.contains(" step `work` timed out\n"), "{log}");
+    assert!(log.contains(" always timed_out work\n"), "{log}");
+    assert!(log.contains(" cleanup\n"), "{log}");
+    assert!(log.ends_with(" status: timed_out\n"), "{log}");
+}
+
+#[test]
+fn background_children_do_not_survive_a_timeout() {
+    let out = tide(&["run", "--timeout", "1", "tests/fixtures/background.lua"]);
+    assert_eq!(code(&out), 1, "{}", stdout(&out));
+    let left = Command::new("pgrep")
+        .args(["-f", "sleep 4041[78]"])
+        .output()
+        .expect("pgrep runs");
+    assert!(
+        !left.status.success(),
+        "left running: {}",
+        String::from_utf8_lossy(&left.stdout)
+    );
+}
+
+#[test]
+fn ctrl_c_cancels_the_run_and_always_still_runs() {
+    let start = std::time::Instant::now();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tide"))
+        .args(["run", "tests/fixtures/sleep_with_cleanup.lua"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn tide");
+    let mut reader = std::io::BufReader::new(child.stdout.take().expect("piped stdout"));
+    let mut log = String::new();
+    // Interrupt only once the command is running, so the signal is never sent too early.
+    loop {
+        let before = log.len();
+        std::io::BufRead::read_line(&mut reader, &mut log).expect("read log");
+        assert!(
+            log.len() > before,
+            "tide exited before the command started:\n{log}"
+        );
+        if log.contains("$ sleep 100") {
+            break;
+        }
+    }
+    Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .expect("kill runs");
+    std::io::Read::read_to_string(&mut reader, &mut log).expect("read log");
+    let status = child.wait().expect("tide exits");
+    assert_eq!(status.code(), Some(1), "{log}");
+    assert!(start.elapsed() < std::time::Duration::from_secs(20));
+    assert!(log.contains(" step `work` cancelled\n"), "{log}");
+    assert!(log.contains(" always cancelled work\n"), "{log}");
+    assert!(log.contains(" cleanup\n"), "{log}");
+    assert!(log.ends_with(" status: cancelled\n"), "{log}");
+}
+
+#[test]
+fn a_child_that_leaves_the_group_cannot_hold_a_timed_out_run() {
+    let start = std::time::Instant::now();
+    let out = tide(&["run", "--timeout", "1", "tests/fixtures/escape_child.lua"]);
+    Command::new("pkill")
+        .args(["-f", "sleep 40419"])
+        .status()
+        .expect("pkill runs");
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    assert!(start.elapsed() < std::time::Duration::from_secs(15));
+    assert!(
+        stdout(&out).ends_with(" status: timed_out\n"),
+        "{}",
+        stdout(&out)
+    );
+}

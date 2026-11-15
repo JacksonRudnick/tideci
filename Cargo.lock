@@ -366,6 +366,7 @@ name = "tideci"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "libc",
  "mlua",
 ]
 

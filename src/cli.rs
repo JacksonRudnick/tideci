@@ -29,6 +29,9 @@ enum Command {
         /// Override a param for this run, as name=value (repeatable)
         #[arg(long = "param", value_name = "NAME=VALUE")]
         params: Vec<String>,
+        /// Stop the run after this many seconds, ending it as timed_out
+        #[arg(long, value_name = "SECS", default_value_t = 1800)]
+        timeout: u32,
         /// Like --param, but the value is masked in the log. It is still visible to other users
         /// in `ps` and kept in shell history, so prefer --param for anything you cannot expose
         #[arg(long = "secret-param", value_name = "NAME=VALUE")]
@@ -47,7 +50,9 @@ pub fn run() {
             check,
             params,
             secret_params,
+            timeout,
         } => {
+            runner::install_cancel_handler();
             let path = file.display().to_string();
             let source = std::fs::read_to_string(&file)
                 .unwrap_or_else(|e| fail(CONFIG_ERROR, format!("{path}: {e}")));
@@ -70,9 +75,10 @@ pub fn run() {
                 )
             });
             let secret_values: Vec<String> = secrets.into_iter().map(|(_, value)| value).collect();
-            match runner::run(&path, &source, &job, &values, &secret_values) {
+            let timeout = std::time::Duration::from_secs(u64::from(timeout));
+            match runner::run(&path, &source, &job, &values, &secret_values, timeout) {
                 Outcome::Passed => {}
-                Outcome::Failed => exit(FAILED),
+                Outcome::Failed | Outcome::TimedOut | Outcome::Cancelled => exit(FAILED),
                 Outcome::ConfigError => exit(CONFIG_ERROR),
             }
         }

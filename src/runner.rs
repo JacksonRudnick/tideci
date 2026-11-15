@@ -2,12 +2,14 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Read};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::rc::Rc;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mlua::{Function, Lua, MultiValue, Table, Value};
 
@@ -16,10 +18,43 @@ use crate::loader::{self, Job, Run, fill};
 /// Largest run log written to the terminal before it is cut off.
 const LOG_CAP: usize = 50 * 1024 * 1024;
 
+/// How often a running command is checked for a deadline or cancel.
+const POLL: Duration = Duration::from_millis(50);
+
+/// Time `always` gets after a run is stopped early, or on any run, for its own commands.
+const ALWAYS_GRACE: Duration = Duration::from_secs(60);
+
+/// How long output may still arrive after a kill. A child that left the group can hold the pipes
+/// open, so the run cannot wait for them past this.
+const DRAIN: Duration = Duration::from_secs(1);
+
+/// Set by Ctrl+C. Only the signal handler and the command wait loop touch it.
+static CANCEL: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_interrupt(_signal: libc::c_int) {
+    // A second interrupt exits at once, for a Lua loop that never reaches a command to see the flag.
+    if CANCEL.swap(true, Ordering::SeqCst) {
+        // SAFETY: _exit is async-signal-safe and skips cleanup, which is the point here.
+        unsafe { libc::_exit(130) }
+    }
+}
+
+/// Makes Ctrl+C and SIGTERM cancel the run instead of killing `tide` at once.
+pub fn install_cancel_handler() {
+    // SAFETY: the handler only touches an atomic, and _exit, both safe inside a signal handler.
+    unsafe {
+        let handler = on_interrupt as *const () as libc::sighandler_t;
+        libc::signal(libc::SIGINT, handler);
+        libc::signal(libc::SIGTERM, handler);
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Outcome {
     Passed,
     Failed,
+    TimedOut,
+    Cancelled,
     ConfigError,
 }
 
@@ -28,7 +63,51 @@ impl Outcome {
         match self {
             Outcome::Passed => "passed",
             Outcome::Failed => "failed",
+            Outcome::TimedOut => "timed_out",
+            Outcome::Cancelled => "cancelled",
             Outcome::ConfigError => "config_error",
+        }
+    }
+}
+
+/// Why a run stopped before its steps finished.
+#[derive(Clone, Copy, PartialEq)]
+enum Stop {
+    TimedOut,
+    Cancelled,
+}
+
+impl Stop {
+    fn outcome(self) -> Outcome {
+        match self {
+            Stop::TimedOut => Outcome::TimedOut,
+            Stop::Cancelled => Outcome::Cancelled,
+        }
+    }
+
+    fn describe(self) -> &'static str {
+        match self {
+            Stop::TimedOut => "timed out",
+            Stop::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// When a command must stop. `cancellable` is off for `always`, so Ctrl+C cannot skip cleanup.
+#[derive(Clone, Copy)]
+struct Control {
+    deadline: Instant,
+    cancellable: bool,
+}
+
+impl Control {
+    fn stop(&self) -> Option<Stop> {
+        if Instant::now() >= self.deadline {
+            Some(Stop::TimedOut)
+        } else if self.cancellable && CANCEL.load(Ordering::SeqCst) {
+            Some(Stop::Cancelled)
+        } else {
+            None
         }
     }
 }
@@ -72,19 +151,25 @@ fn mask(text: &str, secrets: &[String]) -> String {
 
 /// Numbers, timestamps and masks each line of the run log, printing it to the terminal. Every
 /// line leaves the run through here, so masking and the size cap apply everywhere.
-#[derive(Default)]
+/// It also holds the state the run's commands share: when they must stop, and why one did.
 struct Log {
     lines: usize,
     bytes: usize,
     truncated: bool,
     secrets: Vec<String>,
+    control: Control,
+    stopped: Option<Stop>,
 }
 
 impl Log {
-    fn new(secrets: &[String]) -> Self {
+    fn new(secrets: &[String], control: Control) -> Self {
         Log {
+            lines: 0,
+            bytes: 0,
+            truncated: false,
             secrets: secrets.to_vec(),
-            ..Log::default()
+            control,
+            stopped: None,
         }
     }
 
@@ -198,19 +283,23 @@ fn pump<R: Read>(source: R, is_stdout: bool, tx: mpsc::SyncSender<(bool, String)
 struct Ran {
     status: ExitStatus,
     out: Option<String>,
+    stop: Option<Stop>,
 }
 
 /// Echoes and runs `argv` with the scrubbed environment, logging its output as it arrives.
 /// stdout and stderr are read on their own threads, so neither pipe can fill up and stall the
-/// child. Output is kept only when `capture` is set.
-// shortcut: no deadline or process group yet, so a background child that keeps the pipes open
-// holds the run until it exits; upgrade with #10.
-fn exec(log: &SharedLog, argv: &[String], capture: bool) -> io::Result<Ran> {
+/// child. Output is kept only when `capture` is set. Past `control`'s deadline, or on Ctrl+C,
+/// the child's whole process group is killed and the stop is recorded in the log.
+fn exec(log: &SharedLog, argv: &[String], capture: bool, control: Control) -> io::Result<Ran> {
     log.borrow_mut().line(&format!("$ {}", argv.join(" ")));
     let mut child = Command::new(&argv[0])
         .args(&argv[1..])
         .env_clear()
         .envs(scrubbed_env()?)
+        // The child leads its own group, so killing the group also takes its background children.
+        // shortcut: a command that reads /dev/tty (sudo, ssh passphrase) is stopped as a background
+        // group. The daemon has no terminal, so this only affects `tide run` in a terminal.
+        .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -226,17 +315,39 @@ fn exec(log: &SharedLog, argv: &[String], capture: bool) -> io::Result<Ran> {
 
     // Captured output is kept up to the log cap, so a huge capture cannot exhaust memory.
     let mut out = capture.then(String::new);
-    for (is_stdout, line) in rx {
-        if let (true, Some(out)) = (is_stdout, out.as_mut())
-            && out.len() + line.len() < LOG_CAP
-        {
-            out.push_str(&line);
-            out.push('\n');
+    let mut stop = None;
+    let mut stopped_at = None;
+    loop {
+        if stop.is_none() {
+            stop = control.stop();
+            if let Some(reason) = stop {
+                // SAFETY: killpg only signals the group this command started, whose id is its pid.
+                unsafe {
+                    libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+                }
+                log.borrow_mut().stopped = Some(reason);
+                stopped_at = Some(Instant::now());
+            }
         }
-        log.borrow_mut().line(&line);
+        if stopped_at.is_some_and(|at: Instant| at.elapsed() > DRAIN) {
+            break;
+        }
+        match rx.recv_timeout(POLL) {
+            Ok((is_stdout, line)) => {
+                if let (true, Some(out)) = (is_stdout, out.as_mut())
+                    && out.len() + line.len() < LOG_CAP
+                {
+                    out.push_str(&line);
+                    out.push('\n');
+                }
+                log.borrow_mut().line(&line);
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
     }
     let status = child.wait()?;
-    Ok(Ran { status, out })
+    Ok(Ran { status, out, stop })
 }
 
 /// `cmd`, `log` and `notify` for a step. The runner's versions replace the load-time stubs.
@@ -292,8 +403,22 @@ fn install_globals(lua: &Lua, log: &SharedLog) -> mlua::Result<()> {
             };
             let (ignore_failure, capture) = (flag("ignore_failure")?, flag("capture")?);
 
-            let ran = exec(&shared, &argv, capture)
+            let control = shared.borrow().control;
+            if let Some(stop) = control.stop() {
+                shared.borrow_mut().stopped = Some(stop);
+                return Err(mlua::Error::RuntimeError(format!(
+                    "cmd {}",
+                    stop.describe()
+                )));
+            }
+            let ran = exec(&shared, &argv, capture, control)
                 .map_err(|e| mlua::Error::RuntimeError(format!("cannot run `{}`: {e}", argv[0])))?;
+            if let Some(stop) = ran.stop {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "cmd {}",
+                    stop.describe()
+                )));
+            }
             let ok = ran.status.success();
             if !ok && !ignore_failure {
                 return Err(mlua::Error::RuntimeError(format!("cmd: {}", ran.status)));
@@ -370,8 +495,13 @@ pub fn run(
     job: &Job,
     params: &BTreeMap<String, String>,
     secrets: &[String],
+    timeout: Duration,
 ) -> Outcome {
-    let log: SharedLog = Rc::new(RefCell::new(Log::new(secrets)));
+    let control = Control {
+        deadline: Instant::now() + timeout,
+        cancellable: true,
+    };
+    let log: SharedLog = Rc::new(RefCell::new(Log::new(secrets, control)));
     let job_name = Path::new(path)
         .file_stem()
         .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
@@ -392,6 +522,17 @@ pub fn run(
     let mut outcome = Outcome::Passed;
     let mut failed_step = None;
     for (step, function) in job.steps.iter().zip(&loaded.functions) {
+        if let Some(stop) = control.stop() {
+            log.borrow_mut().stopped = Some(stop);
+        }
+        let stopped = log.borrow().stopped;
+        if let Some(stop) = stopped {
+            outcome = stop.outcome();
+            failed_step = Some(step.name.clone());
+            log.borrow_mut()
+                .force(&format!("step `{}` {}", step.name, stop.describe()));
+            break;
+        }
         let result = match (&step.run, function) {
             (Run::Command(args), _) => {
                 match args
@@ -399,7 +540,7 @@ pub fn run(
                     .map(|arg| fill(arg, params))
                     .collect::<Option<Vec<_>>>()
                 {
-                    Some(argv) => exec(&log, &argv, false)
+                    Some(argv) => exec(&log, &argv, false, control)
                         .map_err(|e| e.to_string())
                         .and_then(|ran| match ran.status.success() {
                             true => Ok(()),
@@ -413,16 +554,29 @@ pub fn run(
                 .map_err(loader::lua_err),
             (Run::Function, None) => Err("the step has no function".into()),
         };
-        if let Err(message) = result {
+        // Checked even when the step returned normally, since Lua can swallow the stop with pcall.
+        let stopped = log.borrow().stopped;
+        if let Some(stop) = stopped {
+            outcome = stop.outcome();
+            failed_step = Some(step.name.clone());
             log.borrow_mut()
-                .force(&format!("step `{}` failed: {message}", step.name));
+                .force(&format!("step `{}` {}", step.name, stop.describe()));
+            break;
+        }
+        if let Err(message) = result {
             outcome = Outcome::Failed;
             failed_step = Some(step.name.clone());
+            log.borrow_mut()
+                .force(&format!("step `{}` failed: {message}", step.name));
             break;
         }
     }
 
     if let Some(always) = &loaded.always {
+        log.borrow_mut().control = Control {
+            deadline: Instant::now() + ALWAYS_GRACE,
+            cancellable: false,
+        };
         let status = outcome.name();
         let result = make_ctx(&loaded.lua, &job_name, params)
             .and_then(|ctx| {
