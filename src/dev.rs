@@ -8,10 +8,10 @@ use clap::Subcommand;
 use tokio::runtime::Runtime;
 
 use crate::config;
-use crate::db::{
-    self,
-    jobs::{self, FolderRow, JobRow, NewJob},
-};
+use crate::db::jobs::{self, FolderRow, JobRow, NewJob};
+use crate::db::runs::{self, RunRow};
+use crate::db::{self};
+use crate::log::utc_timestamp;
 
 #[derive(Subcommand)]
 pub enum DevCommand {
@@ -39,6 +39,12 @@ pub enum DevCommand {
     },
     /// List folders and jobs as a tree
     ListJobs,
+    /// Queue a manual run of a job, by its UI path
+    Run { path: String },
+    /// List a job's runs, oldest first
+    ListRuns { path: String },
+    /// Show one run of a job by its number, with its steps
+    ShowRun { path: String, number: i64 },
 }
 
 pub fn run(command: DevCommand) -> Result<(), Box<dyn Error>> {
@@ -72,6 +78,36 @@ pub fn run(command: DevCommand) -> Result<(), Box<dyn Error>> {
                 let folders = jobs::folders(&pool).await?;
                 let jobs = jobs::jobs(&pool).await?;
                 print!("{}", tree(&folders, &jobs));
+            }
+            DevCommand::Run { path } => {
+                let job_id = job_id_at(&pool, &path).await?;
+                let (run_id, number) = runs::enqueue(&pool, job_id).await?;
+                println!("queued run #{number} of {path} (run {run_id})");
+            }
+            DevCommand::ListRuns { path } => {
+                let job_id = job_id_at(&pool, &path).await?;
+                for run in runs::list(&pool, job_id).await? {
+                    println!("{}", describe(&run));
+                }
+            }
+            DevCommand::ShowRun { path, number } => {
+                let job_id = job_id_at(&pool, &path).await?;
+                let run = runs::list(&pool, job_id)
+                    .await?
+                    .into_iter()
+                    .find(|run| run.number == number)
+                    .ok_or_else(|| format!("`{path}` has no run #{number}"))?;
+                println!("{}", describe(&run));
+                for step in runs::steps(&pool, run.id).await? {
+                    println!(
+                        "  {}. {} {} started {} finished {}",
+                        step.idx + 1,
+                        step.name,
+                        step.status,
+                        time(step.started_at),
+                        time(step.finished_at)
+                    );
+                }
             }
         }
         Ok(())
@@ -118,4 +154,47 @@ fn write_level(
             )),
         }
     }
+}
+
+async fn job_id_at(pool: &sqlx::SqlitePool, path: &str) -> db::Result<i64> {
+    let paths = jobs::ui_paths(pool).await?;
+    paths
+        .into_iter()
+        .find(|(job_path, _)| job_path == path)
+        .map(|(_, job)| job.id)
+        .ok_or_else(|| format!("no job at `{path}`").into())
+}
+
+/// One line per run: number, status, trigger, commit, when it was queued, and what went wrong.
+fn describe(run: &RunRow) -> String {
+    let commit = run
+        .commit_sha
+        .as_deref()
+        .map_or("-", |c| c.get(..8).unwrap_or(c));
+    let mut line = format!(
+        "#{:<4} {:<12} {:<8} {:<8} queued {}",
+        run.number,
+        run.status,
+        run.trigger_type,
+        commit,
+        utc_timestamp(run.queued_at as u64)
+    );
+    if let Some(started) = run.started_at {
+        line.push_str(&format!(" started {}", utc_timestamp(started as u64)));
+    }
+    if let Some(finished) = run.finished_at {
+        line.push_str(&format!(" finished {}", utc_timestamp(finished as u64)));
+    }
+    if let Some(step) = &run.failed_step {
+        line.push_str(&format!(" failed step `{step}`"));
+    }
+    if let Some(error) = &run.error {
+        line.push_str(&format!(" error: {error}"));
+    }
+    line
+}
+
+/// A Unix time as a UTC timestamp, or `-` when it has not happened yet.
+fn time(secs: Option<i64>) -> String {
+    secs.map_or("-".into(), |secs| utc_timestamp(secs as u64))
 }

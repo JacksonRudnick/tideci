@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO job_params (job_id, name, default_value) VALUES (?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "44b1f72e03a452fc8c6933abeb7e3a3d08d5e44951864045e4aa490454583f9e"
+}

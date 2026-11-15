@@ -250,7 +250,7 @@ At run time the file is loaded again in a fresh state on the run's thread (§7.1
 ### 7.1 Threading
 
 - tokio runs the web server, scheduler, and dispatcher.
-- Each run gets its own blocking thread (`spawn_blocking`). The thread creates the run's Lua state and keeps it until the run ends. Lua never crosses threads.
+- Each run gets its own blocking thread (`spawn_blocking`). The thread fetches and validates the job file and supervises the run, but the steps run in a supervised job process (`tide exec-job`) in their own process group, so a stop can always end them. The supervisor follows the job's events and writes the run log. Lua never crosses threads.
 - Parts talk over channels:
   - scheduler / UI → dispatcher: "enqueue run"
   - dispatcher → runner thread: start

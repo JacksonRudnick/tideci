@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE run_steps SET status = ?, finished_at = ? WHERE run_id = ? AND idx = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "a0c17b5430dd048943f7c5bebf3b9b9757fd3a599946b7b5124fde4b2410edb8"
+}

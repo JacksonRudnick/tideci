@@ -1,16 +1,16 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT folder_id, name, repo_url, branch, file_path FROM jobs ORDER BY id",
+  "query": "SELECT idx, name, status, started_at, finished_at FROM run_steps\n         WHERE run_id = ? ORDER BY idx",
   "describe": {
     "columns": [
       {
-        "name": "folder_id",
+        "name": "idx",
         "ordinal": 0,
         "type_info": "Integer",
         "origin": {
           "Table": {
-            "table": "jobs",
-            "name": "folder_id"
+            "table": "run_steps",
+            "name": "idx"
           }
         }
       },
@@ -20,55 +20,55 @@
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "jobs",
+            "table": "run_steps",
             "name": "name"
           }
         }
       },
       {
-        "name": "repo_url",
+        "name": "status",
         "ordinal": 2,
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "jobs",
-            "name": "repo_url"
+            "table": "run_steps",
+            "name": "status"
           }
         }
       },
       {
-        "name": "branch",
+        "name": "started_at",
         "ordinal": 3,
-        "type_info": "Text",
+        "type_info": "Integer",
         "origin": {
           "Table": {
-            "table": "jobs",
-            "name": "branch"
+            "table": "run_steps",
+            "name": "started_at"
           }
         }
       },
       {
-        "name": "file_path",
+        "name": "finished_at",
         "ordinal": 4,
-        "type_info": "Text",
+        "type_info": "Integer",
         "origin": {
           "Table": {
-            "table": "jobs",
-            "name": "file_path"
+            "table": "run_steps",
+            "name": "finished_at"
           }
         }
       }
     ],
     "parameters": {
-      "Right": 0
+      "Right": 1
     },
     "nullable": [
+      false,
+      false,
+      false,
       true,
-      false,
-      false,
-      false,
-      false
+      true
     ]
   },
-  "hash": "a2b6df5c9e60df13d1bbb2c33e3a13533bafcb93829247d8088ed534451a663a"
+  "hash": "7e07ca049e4226200957b4b6715e98b3c884db51ee1b944d9d8224e09d196252"
 }

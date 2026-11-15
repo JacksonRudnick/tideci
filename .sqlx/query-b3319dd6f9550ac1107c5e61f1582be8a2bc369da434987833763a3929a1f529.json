@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO run_steps (run_id, idx, name, status, started_at) VALUES (?, ?, ?, 'running', ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "b3319dd6f9550ac1107c5e61f1582be8a2bc369da434987833763a3929a1f529"
+}

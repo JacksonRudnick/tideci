@@ -1,0 +1,297 @@
+//! Black-box tests for `tide serve` running queued runs, using a local bare git repo for the job
+//! file. Each test gets its own data folder and repo.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// A `tide serve` that is stopped with SIGTERM when it goes out of scope.
+struct Daemon(Child);
+
+impl Daemon {
+    fn start(data: &Path) -> Self {
+        let child = Command::new(env!("CARGO_BIN_EXE_tide"))
+            .arg("serve")
+            .env("TIDE_DATA_DIR", data)
+            .spawn()
+            .expect("failed to start tide serve");
+        let daemon = Daemon(child);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !data.join("tideci.db").exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        daemon
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        // SAFETY: the pid belongs to the child this struct owns.
+        unsafe {
+            libc::kill(self.0.id() as i32, libc::SIGTERM);
+        }
+        let _ = self.0.wait();
+    }
+}
+
+/// A fresh folder for one test, with a bare repo whose `tide.lua` is `job`. Returns the repo's
+/// `file://` URL and the folder holding it.
+fn setup(test: &str, job: &str) -> (PathBuf, String) {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test);
+    let _ = fs::remove_dir_all(&root);
+    let work = root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    fs::write(work.join("tide.lua"), job).unwrap();
+    git(&work, &["init", "-q", "-b", "main"]);
+    git(&work, &["add", "tide.lua"]);
+    git(&work, &["commit", "-q", "-m", "job"]);
+    let bare = root.join("repo.git");
+    git(&root, &["clone", "-q", "--bare", "work", "repo.git"]);
+    (root.clone(), format!("file://{}", bare.display()))
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@t")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@t")
+        .output()
+        .expect("failed to run git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn dev(data: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_tide"))
+        .arg("dev")
+        .args(args)
+        .env("TIDE_DATA_DIR", data)
+        .output()
+        .expect("failed to run tide dev")
+}
+
+fn text(out: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+/// Queues a run of `path`, returning its number.
+fn queue(data: &Path, path: &str) -> i64 {
+    let out = dev(data, &["run", path]);
+    assert!(out.status.success(), "{}", text(&out));
+    let text = text(&out);
+    let start = text.find("run #").expect("queue message") + "run #".len();
+    text[start..]
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+/// Waits until run `number` of `path` reaches a final status, then returns its `list-runs` line.
+fn wait_for_run(data: &Path, path: &str, number: i64) -> String {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let out = dev(data, &["list-runs", path]);
+        let listing = text(&out);
+        let line = listing
+            .lines()
+            .find(|line| line.starts_with(&format!("#{number} ")))
+            .unwrap_or("")
+            .to_string();
+        let finished = [
+            "passed",
+            "failed",
+            "config_error",
+            "cancelled",
+            "timed_out",
+            "interrupted",
+        ]
+        .iter()
+        .any(|status| line.contains(&format!(" {status} ")));
+        if finished {
+            return line;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "run #{number} did not finish: {listing}"
+        );
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn run_log(data: &Path, job_id: i64, number: i64) -> String {
+    fs::read_to_string(
+        data.join("jobs")
+            .join(job_id.to_string())
+            .join("runs")
+            .join(format!("{number}.log")),
+    )
+    .unwrap_or_default()
+}
+
+#[test]
+fn a_queued_run_is_picked_up_and_passes() {
+    let (root, url) = setup(
+        "tracer_passes",
+        r#"return {
+  steps = {
+    { name = "hello", run = function(ctx)
+        log("job " .. ctx.job.name .. " run " .. ctx.run_number .. " id " .. ctx.run_id)
+        log("commit " .. ctx.git.commit)
+      end },
+  },
+}"#,
+    );
+    let data = root.join("data");
+    assert!(
+        dev(&data, &["create-job", "sites/game", "--repo", &url])
+            .status
+            .success()
+    );
+    let daemon = Daemon::start(&data);
+
+    let number = queue(&data, "sites/game");
+    let line = wait_for_run(&data, "sites/game", number);
+    assert!(line.contains(" passed "), "{line}");
+
+    let log = run_log(&data, 1, number);
+    let lines: Vec<&str> = log.lines().collect();
+    assert!(
+        lines[0].starts_with("0001 20"),
+        "numbered and timestamped: {log}"
+    );
+    assert!(log.contains("job game run 1 id 1"), "{log}");
+    assert!(log.contains("commit "), "{log}");
+    assert!(log.contains("status: passed"), "{log}");
+    drop(daemon);
+}
+
+#[test]
+fn the_workspace_persists_between_runs_and_numbers_count_per_job() {
+    let (root, url) = setup(
+        "tracer_workspace",
+        r#"return {
+  steps = {
+    { name = "write", run = { "sh", "-c", "echo x >> marker.txt" } },
+    { name = "check", run = { "sh", "-c", "test -f marker.txt && cat marker.txt" } },
+  },
+}"#,
+    );
+    let data = root.join("data");
+    assert!(
+        dev(&data, &["create-job", "one", "--repo", &url])
+            .status
+            .success()
+    );
+    assert!(
+        dev(&data, &["create-job", "two", "--repo", &url])
+            .status
+            .success()
+    );
+    let daemon = Daemon::start(&data);
+
+    let first = queue(&data, "one");
+    let second = queue(&data, "one");
+    let other = queue(&data, "two");
+    wait_for_run(&data, "one", first);
+    wait_for_run(&data, "one", second);
+    wait_for_run(&data, "two", other);
+
+    assert_eq!((first, second, other), (1, 2, 1));
+    let marker = fs::read_to_string(data.join("jobs/1/workspace/marker.txt")).unwrap();
+    assert_eq!(
+        marker.lines().count(),
+        2,
+        "the workspace survives the first run"
+    );
+    drop(daemon);
+}
+
+#[test]
+fn a_failing_step_is_recorded_on_the_run_and_its_steps() {
+    let (root, url) = setup(
+        "tracer_fails",
+        r#"return {
+  steps = {
+    { name = "fine", run = { "true" } },
+    { name = "broken", run = { "false" } },
+    { name = "never", run = { "true" } },
+  },
+}"#,
+    );
+    let data = root.join("data");
+    assert!(
+        dev(&data, &["create-job", "game", "--repo", &url])
+            .status
+            .success()
+    );
+    let daemon = Daemon::start(&data);
+
+    let number = queue(&data, "game");
+    let line = wait_for_run(&data, "game", number);
+    assert!(line.contains(" failed "), "{line}");
+    assert!(line.contains("failed step `broken`"), "{line}");
+
+    let shown = text(&dev(&data, &["show-run", "game", &number.to_string()]));
+    assert!(shown.contains("1. fine passed"), "{shown}");
+    assert!(shown.contains("2. broken failed"), "{shown}");
+    assert!(!shown.contains("never"), "{shown}");
+    drop(daemon);
+}
+
+#[test]
+fn a_broken_job_file_is_a_config_error_with_the_errors_in_the_log() {
+    let (root, url) = setup("tracer_config", "return { steps = { { name = \"a\" } } }\n");
+    let data = root.join("data");
+    assert!(
+        dev(&data, &["create-job", "game", "--repo", &url])
+            .status
+            .success()
+    );
+    let daemon = Daemon::start(&data);
+
+    let number = queue(&data, "game");
+    let line = wait_for_run(&data, "game", number);
+    assert!(line.contains(" config_error "), "{line}");
+    let log = run_log(&data, 1, number);
+    assert!(
+        log.contains("steps[1] (a): run must be a function"),
+        "{log}"
+    );
+    drop(daemon);
+}
+
+#[test]
+fn a_missing_required_param_fails_and_names_it() {
+    let (root, url) = setup(
+        "tracer_required",
+        "return { params = { api_key = required() }, steps = { { name = \"a\", run = { \"true\" } } } }\n",
+    );
+    let data = root.join("data");
+    assert!(
+        dev(&data, &["create-job", "game", "--repo", &url])
+            .status
+            .success()
+    );
+    let daemon = Daemon::start(&data);
+
+    let number = queue(&data, "game");
+    let line = wait_for_run(&data, "game", number);
+    assert!(line.contains(" failed "), "{line}");
+    assert!(line.contains("missing required param `api_key`"), "{line}");
+    drop(daemon);
+}

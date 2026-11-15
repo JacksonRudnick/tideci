@@ -22,11 +22,13 @@ pub struct FolderRow {
 
 #[derive(Debug)]
 pub struct JobRow {
+    pub id: i64,
     pub folder_id: Option<i64>,
     pub name: String,
     pub repo_url: String,
     pub branch: String,
     pub file_path: String,
+    pub timeout_secs: i64,
 }
 
 /// Creates the job at `path` (like `sites/blog/game`), making any folders on the way that do not
@@ -127,9 +129,105 @@ pub async fn folders(pool: &SqlitePool) -> Result<Vec<FolderRow>> {
 pub async fn jobs(pool: &SqlitePool) -> Result<Vec<JobRow>> {
     let rows = sqlx::query_as!(
         JobRow,
-        "SELECT folder_id, name, repo_url, branch, file_path FROM jobs ORDER BY id"
+        "SELECT id, folder_id, name, repo_url, branch, file_path, timeout_secs
+         FROM jobs ORDER BY id"
     )
     .fetch_all(pool)
     .await?;
     Ok(rows)
+}
+
+/// Every job with its UI path, like `sites/blog/game`.
+pub async fn ui_paths(pool: &SqlitePool) -> Result<Vec<(String, JobRow)>> {
+    let folders = folders(pool).await?;
+    let jobs = jobs(pool).await?;
+    let mut paths = Vec::new();
+    for job in jobs {
+        let mut path = job.name.clone();
+        let mut parent = job.folder_id;
+        while let Some(id) = parent {
+            let folder = folders
+                .iter()
+                .find(|f| f.id == id)
+                .ok_or("a job's folder is missing")?;
+            path = format!("{}/{path}", folder.name);
+            parent = folder.parent_id;
+        }
+        paths.push((path, job));
+    }
+    Ok(paths)
+}
+
+/// Saves a job file version unless its content is already saved, and makes it the job's current
+/// version. Returns the version's ID.
+pub async fn record_version(
+    pool: &SqlitePool,
+    job_id: i64,
+    commit: &str,
+    content_hash: &str,
+    content: &str,
+) -> Result<i64> {
+    let mut tx = pool.begin().await?;
+    sqlx::query!(
+        "INSERT INTO job_file_versions (job_id, commit_sha, content_hash, content, fetched_at)
+         VALUES (?, ?, ?, ?, ?) ON CONFLICT (job_id, content_hash) DO NOTHING",
+        job_id,
+        commit,
+        content_hash,
+        content,
+        now()
+    )
+    .execute(&mut *tx)
+    .await?;
+    let id = sqlx::query_scalar!(
+        "SELECT id AS \"id!\" FROM job_file_versions WHERE job_id = ? AND content_hash = ?",
+        job_id,
+        content_hash
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query!(
+        "UPDATE jobs SET current_version_id = ? WHERE id = ?",
+        id,
+        job_id
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+/// Replaces the job's last good params (name and default, `None` for required).
+pub async fn save_params(
+    pool: &SqlitePool,
+    job_id: i64,
+    params: &[(String, Option<String>)],
+) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    sqlx::query!("DELETE FROM job_params WHERE job_id = ?", job_id)
+        .execute(&mut *tx)
+        .await?;
+    for (name, default) in params {
+        sqlx::query!(
+            "INSERT INTO job_params (job_id, name, default_value) VALUES (?, ?, ?)",
+            job_id,
+            name,
+            default
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn set_config_error(pool: &SqlitePool, job_id: i64, error: Option<&str>) -> Result<()> {
+    sqlx::query!(
+        "UPDATE jobs SET last_config_error = ? WHERE id = ?",
+        error,
+        job_id
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
 }

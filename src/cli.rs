@@ -10,6 +10,7 @@ use clap::{Parser, Subcommand};
 
 use crate::dev;
 use crate::loader::{self, JobFile};
+use crate::log::RunLog;
 use crate::params::merge_params;
 use crate::protocol::{CommandEnv, JobStart, Outcome, RunContext};
 use crate::runner;
@@ -169,14 +170,17 @@ pub fn run() {
                 },
                 ctx: local_context(path),
             };
-            let outcome = supervisor::run(RunConfig {
-                start,
-                secrets: secret_values,
-                timeout,
-                cancel,
-                log: Box::new(io::stdout()),
-                on_step: Box::new(|_| {}),
-            });
+            let mut log = RunLog::new(Box::new(io::stdout()), &secret_values);
+            let outcome = supervisor::run(
+                RunConfig {
+                    start,
+                    timeout,
+                    cancel,
+                    on_step: Box::new(|_| {}),
+                },
+                &mut log,
+            );
+            log.status(&outcome);
             let _ = fs::remove_dir_all(&home);
             match exit_code(outcome) {
                 0 => {}

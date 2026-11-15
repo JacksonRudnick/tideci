@@ -1,0 +1,200 @@
+//! One run from start to finish (design §7.4). The steps run in a job process (see `supervisor`);
+//! this module does everything before and after them, on the run's own blocking thread.
+
+use std::fs::{self, File};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use sqlx::SqlitePool;
+use tokio::runtime::Handle;
+
+use crate::db::jobs::{self, JobRow};
+use crate::db::runs;
+use crate::git;
+use crate::loader::{self, JobFile};
+use crate::log::RunLog;
+use crate::params::merge_params;
+use crate::protocol::{CommandEnv, GitInfo, JobStart, Outcome, RunContext, StepEvent};
+use crate::stop::Cancel;
+use crate::supervisor::{self, RunConfig};
+
+/// A run the dispatcher has claimed: its ID, its job, and its number within the job.
+pub struct Claimed {
+    pub run_id: i64,
+    pub job_id: i64,
+    pub number: i64,
+}
+
+/// Runs a claimed run to its final status and records it. Anything that stops the run before its
+/// steps is written to the log and to the run row.
+pub fn execute(
+    pool: &SqlitePool,
+    handle: &Handle,
+    data_dir: &Path,
+    run: &Claimed,
+    cancel: Arc<Cancel>,
+) {
+    let job_dir = data_dir.join("jobs").join(run.job_id.to_string());
+    let (outcome, error) = match open_log(&job_dir, run.number) {
+        Ok(file) => {
+            let mut log = RunLog::new(Box::new(file), &[]);
+            let (outcome, error) = run_job(pool, handle, &job_dir, run, cancel, &mut log);
+            log.status(&outcome);
+            (outcome, error)
+        }
+        Err(e) => (
+            Outcome::Failed,
+            Some(format!("cannot create the run log: {e}")),
+        ),
+    };
+    let finished = handle.block_on(runs::finish(
+        pool,
+        run.run_id,
+        &outcome.to_string(),
+        error.as_deref(),
+    ));
+    if let Err(e) = finished {
+        eprintln!("cannot record run {}: {e}", run.run_id);
+    }
+}
+
+fn open_log(job_dir: &Path, number: i64) -> std::io::Result<File> {
+    let runs = job_dir.join("runs");
+    fs::create_dir_all(&runs)?;
+    File::create(runs.join(format!("{number}.log")))
+}
+
+/// The steps of the lifecycle, from the fetch to the last `always`. Returns the outcome and the
+/// error that explains it, if any.
+fn run_job(
+    pool: &SqlitePool,
+    handle: &Handle,
+    job_dir: &Path,
+    run: &Claimed,
+    cancel: Arc<Cancel>,
+    log: &mut RunLog,
+) -> (Outcome, Option<String>) {
+    let (path, job) = match handle.block_on(jobs::ui_paths(pool)) {
+        Ok(paths) => match paths.into_iter().find(|(_, job)| job.id == run.job_id) {
+            Some(found) => found,
+            None => return (Outcome::Failed, Some("the job no longer exists".into())),
+        },
+        Err(e) => return (Outcome::Failed, Some(e.to_string())),
+    };
+
+    let fetched = match git::fetch(job_dir, &job.repo_url, &job.branch, &job.file_path) {
+        Ok(fetched) => fetched,
+        Err(e) => return fail(log, Outcome::Failed, e),
+    };
+    let version = match handle.block_on(jobs::record_version(
+        pool,
+        job.id,
+        &fetched.commit,
+        &fetched.hash,
+        &fetched.content,
+    )) {
+        Ok(version) => version,
+        Err(e) => return fail(log, Outcome::Failed, e.to_string()),
+    };
+    let _ = handle.block_on(runs::set_version(pool, run.run_id, version));
+    // The cache the UI and the workspace browser read; the version above is the source of truth.
+    if let Err(e) = fs::write(job_dir.join("job.lua"), &fetched.content) {
+        return fail(log, Outcome::Failed, format!("cannot write job.lua: {e}"));
+    }
+
+    let file = JobFile {
+        path: job.file_path.clone(),
+        source: fetched.content.clone(),
+    };
+    let loaded = match loader::load(&file) {
+        Ok(loaded) => loaded,
+        Err(errors) => {
+            let text = errors.join("\n");
+            let _ = handle.block_on(jobs::set_config_error(pool, job.id, Some(&text)));
+            return fail(log, Outcome::ConfigError, text);
+        }
+    };
+    let _ = handle.block_on(jobs::set_config_error(pool, job.id, None));
+    let defaults: Vec<(String, Option<String>)> = loaded
+        .params
+        .iter()
+        .map(|(name, default)| (name.clone(), default.clone()))
+        .collect();
+    let _ = handle.block_on(jobs::save_params(pool, job.id, &defaults));
+
+    let params = match merge_params(&loaded, &[]) {
+        Ok(params) => params,
+        Err(errors) => return fail(log, Outcome::Failed, errors.join("; ")),
+    };
+    let saved: Vec<(String, String)> = params.clone().into_iter().collect();
+    let _ = handle.block_on(runs::save_params(pool, run.run_id, &saved));
+
+    let workspace = job_dir.join("workspace");
+    if let Err(e) = fs::create_dir_all(&workspace) {
+        return fail(
+            log,
+            Outcome::Failed,
+            format!("cannot create the workspace: {e}"),
+        );
+    }
+    let start = JobStart {
+        file,
+        params,
+        env: CommandEnv {
+            home: job_dir.display().to_string(),
+            workdir: workspace.display().to_string(),
+            vars: Vec::new(),
+        },
+        ctx: context(&job, path, run, fetched.commit),
+    };
+    let config = RunConfig {
+        start,
+        timeout: timeout(&job),
+        cancel,
+        on_step: record_steps(pool.clone(), handle.clone(), run.run_id),
+    };
+    (supervisor::run(config, log), None)
+}
+
+/// Logs the error and returns it with the outcome.
+fn fail(log: &mut RunLog, outcome: Outcome, error: String) -> (Outcome, Option<String>) {
+    log.print_past_cap(&error);
+    (outcome, Some(error))
+}
+
+fn context(job: &JobRow, path: String, run: &Claimed, commit: String) -> RunContext {
+    RunContext {
+        job_name: job.name.clone(),
+        job_path: path,
+        schedule: None,
+        git: Some(GitInfo {
+            repo: job.repo_url.clone(),
+            branch: job.branch.clone(),
+            commit,
+        }),
+        run_id: run.run_id.to_string(),
+        run_number: run.number,
+    }
+}
+
+fn timeout(job: &JobRow) -> Duration {
+    Duration::from_secs(u64::try_from(job.timeout_secs).unwrap_or(0))
+}
+
+/// Writes each step's start, end and status to the run as the job reports them.
+fn record_steps(pool: SqlitePool, handle: Handle, run_id: i64) -> Box<dyn FnMut(StepEvent) + Send> {
+    let mut idx: i64 = 0;
+    Box::new(move |event| match event {
+        StepEvent::Started(name) => {
+            let _ = handle.block_on(runs::start_step(&pool, run_id, idx, &name));
+            idx += 1;
+        }
+        StepEvent::Ended { name, outcome } => {
+            let _ = handle.block_on(runs::end_step(&pool, run_id, idx - 1, &outcome.to_string()));
+            if outcome != Outcome::Passed {
+                let _ = handle.block_on(runs::set_failed_step(&pool, run_id, &name));
+            }
+        }
+    })
+}

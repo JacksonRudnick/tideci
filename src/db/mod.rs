@@ -2,6 +2,7 @@
 //! migrations run on every start.
 
 pub mod jobs;
+pub mod runs;
 
 use std::error::Error;
 use std::path::Path;
