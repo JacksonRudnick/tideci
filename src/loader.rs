@@ -75,8 +75,6 @@ fn parse_arg(
 /// Substitutes params inside one argument. The result is always a single argument, so
 /// spaces and `;` in a value are harmless, but a value can still start with `-`.
 /// `None` if a referenced param has no value.
-// Used by the run command in the next ticket.
-#[allow(dead_code)]
 pub fn fill(arg: &[Piece], params: &BTreeMap<String, String>) -> Option<String> {
     arg.iter()
         .map(|p| match p {

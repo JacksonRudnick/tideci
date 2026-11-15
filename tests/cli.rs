@@ -166,3 +166,116 @@ fn a_broken_params_table_does_not_make_every_placeholder_unknown() {
     assert!(err.contains("params: must be a table"), "{err:?}");
     assert!(!err.contains("unknown param"), "{err:?}");
 }
+
+fn code(out: &Output) -> i32 {
+    out.status.code().expect("killed by a signal")
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[test]
+fn run_passes_and_exits_zero() {
+    let out = tide(&["run", "examples/jobs/hello.lua"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(stdout(&out).ends_with(" hello\n"), "{}", stdout(&out));
+}
+
+#[test]
+fn param_overrides_the_file_default() {
+    let out = tide(&[
+        "run",
+        "tests/fixtures/fake_build.lua",
+        "--param",
+        "out=dist",
+        "--param",
+        "commit=v2",
+    ]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let log = stdout(&out);
+    assert!(log.contains("fetching v2"), "{log}");
+    assert!(!log.contains("fetching main"), "{log}");
+    assert!(log.contains("OUT=dist"), "{log}");
+}
+
+#[test]
+fn file_default_is_used_when_not_overridden() {
+    let out = tide(&[
+        "run",
+        "tests/fixtures/fake_build.lua",
+        "--param",
+        "out=dist",
+    ]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(stdout(&out).contains("fetching main"));
+}
+
+#[test]
+fn missing_required_param_refuses_to_start_and_names_it() {
+    let out = tide(&["run", "tests/fixtures/fake_build.lua"]);
+    assert_eq!(code(&out), 2);
+    assert!(stderr(&out).contains("missing required param `out`"));
+    assert!(!stdout(&out).contains("$ "), "nothing should have run");
+}
+
+#[test]
+fn unknown_param_override_is_a_config_error() {
+    let out = tide(&[
+        "run",
+        "tests/fixtures/fake_build.lua",
+        "--param",
+        "out=x",
+        "--param",
+        "nope=1",
+    ]);
+    assert_eq!(code(&out), 2);
+    assert!(stderr(&out).contains("unknown param `nope`"));
+}
+
+#[test]
+fn param_without_an_equals_sign_is_a_config_error() {
+    let out = tide(&["run", "tests/fixtures/fake_build.lua", "--param", "out"]);
+    assert_eq!(code(&out), 2);
+    assert!(stderr(&out).contains("must look like name=value"));
+}
+
+#[test]
+fn a_failing_step_stops_the_run_with_exit_one() {
+    let out = tide(&["run", "tests/fixtures/failing_build.lua"]);
+    assert_eq!(code(&out), 1);
+    let log = stdout(&out);
+    assert!(log.contains("$ false"), "{log}");
+    assert!(log.contains("step `test` failed"), "{log}");
+    assert!(!log.contains("never"), "{log}");
+}
+
+#[test]
+fn a_job_file_error_exits_two() {
+    let out = tide(&["run", "--check", "tests/fixtures/missing_steps.lua"]);
+    assert_eq!(code(&out), 2);
+}
+
+#[test]
+fn log_lines_are_numbered_and_timestamped() {
+    let out = tide(&[
+        "run",
+        "tests/fixtures/fake_build.lua",
+        "--param",
+        "out=dist",
+    ]);
+    let log = stdout(&out);
+    let lines: Vec<&str> = log.lines().collect();
+    assert!(lines.len() >= 4, "{log}");
+    for (i, line) in lines.iter().enumerate() {
+        let mut parts = line.splitn(3, ' ');
+        let n = parts.next().unwrap();
+        let ts = parts.next().unwrap();
+        assert_eq!(n, format!("{:04}", i + 1), "{line}");
+        assert!(
+            ts.len() == 20 && ts.ends_with('Z') && ts.contains('T'),
+            "{line}"
+        );
+    }
+    assert!(log.contains("$ echo fetching main\n"), "{log}");
+}
