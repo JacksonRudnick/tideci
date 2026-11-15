@@ -241,7 +241,7 @@ At run time the file is loaded again in a fresh state on the run's thread (§7.1
 - The schedule editor previews the next 5 run times as you type.
 - **Missed runs** (tideci was down at a scheduled time): per-job "catch up" checkbox, off by default. When on, the job runs once on startup no matter how many times were missed.
 - **Overlap:** triggers are never folded. Every trigger creates its own run, and a job's runs execute one at a time in run order.
-- **Queue cap:** at most 10 queued runs per job from **scheduled** triggers (default; global in `tideci.toml`, overridable per job). A scheduled trigger over the cap is skipped and the skip is recorded and shown on the job page. Manual runs are always queued. Catch-up enqueues exactly one run.
+- **Queue cap:** at most 10 queued runs per job from **scheduled** triggers (default; global in `tideci.toml`, overridable per job). A scheduled trigger over the cap is skipped: it is recorded as a run with status `skipped` (it takes a run number, and the error says why), and shown on the job page. The cap is the job's own `queue_cap`, else `TIDE_QUEUE_CAP`, else `queue_cap` in `tideci.toml`, else 10. Manual runs are always queued. Catch-up enqueues exactly one run.
 
 ---
 
@@ -267,6 +267,8 @@ At run time the file is loaded again in a fresh state on the run's thread (§7.1
 
 `queued` → `running` → one of:
 `passed`, `failed`, `timed_out`, `cancelled`, `config_error`, `interrupted`
+
+A scheduled trigger over the queue cap is recorded directly as `skipped` and never runs (§6). A queued run that is cancelled becomes `cancelled` without starting.
 
 ### 7.4 Lifecycle of one run
 
@@ -469,7 +471,7 @@ Uses sqlx, WAL mode, and numbered migration files.
 |---|---|---|
 | id | integer pk | |
 | job_id | integer fk | |
-| commit | text | |
+| commit_sha | text | the commit the file came from |
 | content_hash | text | unique per job |
 | content | text | |
 | fetched_at | timestamp | |
@@ -482,12 +484,13 @@ Uses sqlx, WAL mode, and numbered migration files.
 | number | integer | unique per job |
 | status | text | §7.3 |
 | trigger_type | text | `schedule`, `manual`, later `webhook` |
-| trigger_detail | text (JSON) | |
+| trigger_detail | text (JSON) | manual runs: `{"version": commit, "params": {...}}`, each optional |
 | version_id | integer fk null | job file version used |
 | fetch_warning | text null | |
 | failed_step | text null | |
 | error | text null | |
-| queued_at / started_at / finished_at | timestamp | |
+| cancel_requested | integer | 1 once `tide dev cancel` asks for the run to stop |
+| queued_at / started_at / finished_at | timestamp | Unix seconds |
 
 **run_params**
 | column | type | notes |

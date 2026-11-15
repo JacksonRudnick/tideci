@@ -73,40 +73,40 @@ Goal: a job file runs correctly from the command line. Everything later builds o
 Goal: tideci runs as a service, stores jobs and runs, and fetches job files from git. Still no web UI; use a small dev CLI to create jobs.
 
 ### M4 — Database (M)
-- [ ] sqlx with SQLite, WAL mode, migrations in `src/db/migrations/`
-- [ ] Tables from §12
-- [ ] Query modules per table group
-- [ ] `cargo sqlx prepare` and commit `.sqlx/`. Add a CI check that it's up to date
-- [ ] Data folder layout (§3.1) created on startup
-- [ ] Dev CLI: `tide dev create-job`, `tide dev list-jobs`
+- [x] sqlx with SQLite, WAL mode, migrations in `src/db/migrations/`
+- [x] Tables from §12
+- [x] Query modules per table group
+- [x] `cargo sqlx prepare` and commit `.sqlx/`. Add a CI check that it's up to date
+- [x] Data folder layout (§3.1) created on startup
+- [x] Dev CLI: `tide dev create-job`, `tide dev list-jobs`
 
 **Done when:** jobs and folders can be created, listed, and nested, and survive restarts.
 
 ### M5 — Git (M)
-- [ ] `GIT_SSH_COMMAND` in the child environment, pointing at the key and `known_hosts`
-- [ ] Generate the ed25519 key on first start. Command to print the public key
-- [ ] `known_hosts` with GitHub's published keys built in, strict checking
-- [ ] Partial clone with sparse checkout into `.gitcache/` (§5.2)
-- [ ] Fetch newest or pinned commit, compare commit and content hash, save new versions
-- [ ] Fetch failure: fall back to the saved copy with a warning (pinned jobs use the pinned version's row in `job_file_versions`), fail if that row is missing
-- [ ] Record the version on each run
+- [x] `GIT_SSH_COMMAND` in the child environment, pointing at the key and `known_hosts`
+- [x] Generate the ed25519 key on first start. Command to print the public key
+- [x] `known_hosts` with GitHub's published keys built in, strict checking
+- [x] Partial clone with sparse checkout into `.gitcache/` (§5.2)
+- [x] Fetch newest or pinned commit, compare commit and content hash, save new versions
+- [x] Fetch failure: fall back to the saved copy with a warning (pinned jobs use the pinned version's row in `job_file_versions`), fail if that row is missing
+- [x] Record the version on each run
 
 **Done when:** a job pointed at a real private repo fetches only its Lua file, editing and pushing the file creates a new version, and unplugging the network falls back correctly.
 
 **Watch out:** check what `.gitcache` actually downloads on a big repo. If it pulls everything, the clone flags are wrong.
 
 ### M6 — Dispatcher and run lifecycle (L)
-- [ ] `tide serve` starts tokio and the dispatcher
-- [ ] Run rows and the full lifecycle (§7.4): fetch → load → params → steps → always → status
-- [ ] Per-job run numbers
-- [ ] Each run on its own blocking thread, talking over channels
-- [ ] Queue in the database: every trigger is its own run, oldest first, one running per job, concurrency limit. No folding
-- [ ] Scheduled-trigger queue cap per job (default 10, `tideci.toml`, per-job override)
-- [ ] Logs written to `jobs/<id>/runs/<n>.log`
-- [ ] Params merge with saved overrides (§4.2), required check, saved per run
-- [ ] Startup recovery: `running` → `interrupted`
-- [ ] Shutdown: stop new runs, cancel running jobs and run `always` within the grace period (30s total), kill, mark interrupted
-- [ ] Dev CLI: `tide dev run <job>`, `tide dev cancel <run>`
+- [x] `tide serve` starts tokio and the dispatcher
+- [x] Run rows and the full lifecycle (§7.4): fetch → load → params → steps → always → status
+- [x] Per-job run numbers
+- [x] Each run on its own blocking thread, talking over channels
+- [x] Queue in the database: every trigger is its own run, oldest first, one running per job, concurrency limit. No folding
+- [x] Scheduled-trigger queue cap per job (default 10, `tideci.toml`, per-job override)
+- [x] Logs written to `jobs/<id>/runs/<n>.log`
+- [x] Params merge with saved overrides (§4.2), required check, saved per run
+- [x] Startup recovery: `running` → `interrupted`
+- [x] Shutdown: stop new runs, cancel running jobs and run `always` within the grace period (30s total), kill, mark interrupted
+- [x] Dev CLI: `tide dev run <job>`, `tide dev cancel <run>`
 
 **Done when:** 5 jobs queued at once with a limit of 2 run correctly, killing the daemon mid-run leaves `interrupted` runs after restart, and `docker stop`-style shutdown works.
 
