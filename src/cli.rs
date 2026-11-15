@@ -34,7 +34,7 @@ pub fn run() {
             let path = file.display().to_string();
             let source =
                 std::fs::read_to_string(&file).unwrap_or_else(|e| fail(format!("{path}: {e}")));
-            let job = loader::load(&path, &source).unwrap_or_else(|e| fail(e));
+            let job = loader::load(&path, &source).unwrap_or_else(|errors| fail(errors.join("\n")));
             if check {
                 print!("{job}");
             }

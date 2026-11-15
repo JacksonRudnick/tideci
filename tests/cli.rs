@@ -69,3 +69,71 @@ fn check_fails_when_the_file_does_not_return_a_table() {
     let out = tide(&["run", "--check", "tests/fixtures/not_a_table.lua"]);
     assert!(!out.status.success());
 }
+
+fn check_errors(fixture: &str) -> String {
+    let out = tide(&["run", "--check", &format!("tests/fixtures/{fixture}.lua")]);
+    assert!(!out.status.success(), "{fixture} should fail");
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[test]
+fn each_kind_of_mistake_gets_a_readable_message() {
+    let cases = [
+        ("unknown_key", "unknown key `step`, did you mean `steps`?"),
+        (
+            "gappy_steps",
+            "steps: must be a list with no gaps or named keys",
+        ),
+        (
+            "named_steps",
+            "steps: must be a list with no gaps or named keys",
+        ),
+        ("duplicate_name", "steps[2] (a): duplicate step name"),
+        ("missing_name", "steps[1]: name must be a string"),
+        ("empty_name", "steps[1]: name must be a string"),
+        (
+            "bad_run",
+            "steps[1] (a): run must be a function or a non-empty list of strings",
+        ),
+        (
+            "empty_run",
+            "steps[1] (a): run must be a function or a non-empty list of strings",
+        ),
+        (
+            "bad_params",
+            "params.retries: must be a string or required()",
+        ),
+        ("bad_always", "always: must be a function"),
+        ("missing_steps", "missing required key `steps`"),
+        ("not_a_table", "job file must return a table"),
+    ];
+    for (fixture, expected) in cases {
+        let err = check_errors(fixture);
+        assert!(err.contains(expected), "{fixture}: got {err:?}");
+    }
+}
+
+#[test]
+fn lua_errors_name_the_file_and_line_without_a_traceback() {
+    let err = check_errors("syntax_error");
+    assert!(err.contains("syntax_error.lua:"), "{err:?}");
+    assert!(!err.contains("stack traceback"), "{err:?}");
+}
+
+#[test]
+fn all_errors_are_reported_in_one_pass() {
+    let err = check_errors("three_mistakes");
+    assert!(
+        err.contains("unknown key `param`, did you mean `params`?"),
+        "{err:?}"
+    );
+    assert!(err.contains("steps[2] (a): duplicate step name"), "{err:?}");
+    assert!(err.contains("always: must be a function"), "{err:?}");
+}
+
+#[test]
+fn errors_come_out_in_a_stable_order() {
+    let err = check_errors("unknown_keys");
+    let at = |key: &str| err.find(&format!("unknown key `{key}`")).unwrap();
+    assert!(at("alpha") < at("mid") && at("mid") < at("zeta"), "{err:?}");
+}
