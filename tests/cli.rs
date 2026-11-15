@@ -31,13 +31,41 @@ fn run_requires_a_file() {
 }
 
 #[test]
-fn serve_takes_no_file() {
-    let out = tide(&["serve"]);
+fn run_accepts_the_example_job() {
+    let out = tide(&["run", "examples/jobs/hello.lua"]);
     assert!(out.status.success());
 }
 
 #[test]
-fn run_accepts_a_fixture_file() {
-    let out = tide(&["run", "tests/fixtures/hello.lua"]);
+fn run_fails_on_a_missing_file() {
+    let out = tide(&["run", "tests/fixtures/nope.lua"]);
+    assert!(!out.status.success());
+}
+
+#[test]
+fn check_prints_the_parsed_job() {
+    let out = tide(&["run", "--check", "tests/fixtures/full.lua"]);
     assert!(out.status.success());
+    assert_eq!(
+        stdout(&out),
+        "params:\n  api_key = (required)\n  commit = \"main\"\n\
+         steps:\n  1. clone: git clone x\n  2. deploy: (function)\n\
+         always: yes\n"
+    );
+}
+
+#[test]
+fn job_files_cannot_use_unsafe_libraries() {
+    let out = tide(&["run", "--check", "tests/fixtures/sandbox.lua"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn check_fails_when_the_file_does_not_return_a_table() {
+    let out = tide(&["run", "--check", "tests/fixtures/not_a_table.lua"]);
+    assert!(!out.status.success());
 }
