@@ -36,6 +36,20 @@ pub enum DevCommand {
         /// Most scheduled runs that may queue for this job
         #[arg(long, value_name = "N")]
         queue_cap: Option<i64>,
+        /// An env var for every command of the job, as KEY=VALUE (repeatable)
+        #[arg(long = "env", value_name = "KEY=VALUE")]
+        env: Vec<String>,
+        /// Like --env, but masked in the log. It is visible to other users in `ps`, so prefer
+        /// --env for anything you cannot expose
+        #[arg(long = "secret-env", value_name = "KEY=VALUE")]
+        secret_env: Vec<String>,
+        /// A saved value for a param, as NAME=VALUE (repeatable)
+        #[arg(long = "param", value_name = "NAME=VALUE")]
+        params: Vec<String>,
+        /// Like --param, but masked in the log and shown as *** on runs (same `ps` caveat as
+        /// --secret-env)
+        #[arg(long = "secret-param", value_name = "NAME=VALUE")]
+        secret_params: Vec<String>,
     },
     /// List folders and jobs as a tree
     ListJobs,
@@ -45,6 +59,9 @@ pub enum DevCommand {
         /// Run this commit once, instead of the job's pinned or newest version
         #[arg(long, value_name = "COMMIT")]
         version: Option<String>,
+        /// A value for a param in this run only, as NAME=VALUE (repeatable)
+        #[arg(long = "param", value_name = "NAME=VALUE")]
+        params: Vec<String>,
     },
     /// List the saved versions of a job's file
     ListVersions { path: String },
@@ -68,6 +85,10 @@ pub fn run(command: DevCommand) -> Result<(), Box<dyn Error>> {
                 timeout,
                 pin,
                 queue_cap,
+                env,
+                secret_env,
+                params,
+                secret_params,
             } => {
                 let job = NewJob {
                     repo_url: repo,
@@ -78,6 +99,38 @@ pub fn run(command: DevCommand) -> Result<(), Box<dyn Error>> {
                     queue_cap,
                 };
                 let id = jobs::create_job(&pool, &path, &job).await?;
+                for (key, value) in pairs(&env)? {
+                    let env = jobs::EnvRow {
+                        key,
+                        value,
+                        is_secret: false,
+                    };
+                    jobs::add_env(&pool, id, &env).await?;
+                }
+                for (key, value) in pairs(&secret_env)? {
+                    let env = jobs::EnvRow {
+                        key,
+                        value,
+                        is_secret: true,
+                    };
+                    jobs::add_env(&pool, id, &env).await?;
+                }
+                for (name, value) in pairs(&params)? {
+                    let o = jobs::OverrideRow {
+                        name,
+                        value,
+                        is_secret: false,
+                    };
+                    jobs::add_override(&pool, id, &o).await?;
+                }
+                for (name, value) in pairs(&secret_params)? {
+                    let o = jobs::OverrideRow {
+                        name,
+                        value,
+                        is_secret: true,
+                    };
+                    jobs::add_override(&pool, id, &o).await?;
+                }
                 fs::create_dir_all(data_dir.join("jobs").join(id.to_string()))?;
                 println!("created job {path}");
             }
@@ -86,9 +139,17 @@ pub fn run(command: DevCommand) -> Result<(), Box<dyn Error>> {
                 let jobs = jobs::jobs(&pool).await?;
                 print!("{}", tree(&folders, &jobs));
             }
-            DevCommand::Run { path, version } => {
+            DevCommand::Run {
+                path,
+                version,
+                params,
+            } => {
                 let job_id = job_id_at(&pool, &path).await?;
-                let (run_id, number) = runs::enqueue(&pool, job_id, version.as_deref()).await?;
+                let request = runs::Request {
+                    version,
+                    params: pairs(&params)?.into_iter().collect(),
+                };
+                let (run_id, number) = runs::enqueue(&pool, job_id, &request).await?;
                 println!("queued run #{number} of {path} (run {run_id})");
             }
             DevCommand::ListVersions { path } => {
@@ -120,6 +181,9 @@ pub fn run(command: DevCommand) -> Result<(), Box<dyn Error>> {
                     .find(|run| run.number == number)
                     .ok_or_else(|| format!("`{path}` has no run #{number}"))?;
                 println!("{}", describe(&run));
+                for param in runs::params(&pool, run.id).await? {
+                    println!("  param {}={}", param.name, param.value);
+                }
                 for step in runs::steps(&pool, run.id).await? {
                     println!(
                         "  {}. {} {} started {} finished {}",
@@ -222,4 +286,16 @@ fn describe(run: &RunRow) -> String {
 /// A Unix time as a UTC timestamp, or `-` when it has not happened yet.
 fn time(secs: Option<i64>) -> String {
     secs.map_or("-".into(), |secs| utc_timestamp(secs as u64))
+}
+
+/// Splits each `KEY=VALUE` argument. The error names only the flag, so a secret typed without `=`
+/// is never printed.
+fn pairs(args: &[String]) -> db::Result<Vec<(String, String)>> {
+    args.iter()
+        .map(|arg| {
+            arg.split_once('=')
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .ok_or_else(|| "expected KEY=VALUE".into())
+        })
+        .collect()
 }

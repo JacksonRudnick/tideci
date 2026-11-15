@@ -1,8 +1,22 @@
 //! Runs: queuing them, the dispatcher's claims, and what a run records as it goes.
 
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
 use super::{Result, now};
+
+/// What a manual run asked for beyond the job's saved settings. Stored as the run's trigger detail.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Request {
+    /// A commit to run once, instead of the job's pinned or newest version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Param values for this run only, the highest layer (§4.2).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, String>,
+}
 
 #[derive(Debug)]
 pub struct RunRow {
@@ -28,10 +42,10 @@ pub struct StepRow {
     pub finished_at: Option<i64>,
 }
 
-/// Queues a run of a job, numbering it from the job's own counter. `version` is a commit to run
-/// once, instead of the job's current one. Returns the run's ID and number.
-pub async fn enqueue(pool: &SqlitePool, job_id: i64, version: Option<&str>) -> Result<(i64, i64)> {
-    let detail = version.map(|commit| serde_json::json!({ "version": commit }).to_string());
+/// Queues a manual run of a job, numbering it from the job's own counter. Returns the run's ID and
+/// number.
+pub async fn enqueue(pool: &SqlitePool, job_id: i64, request: &Request) -> Result<(i64, i64)> {
+    let detail = serde_json::to_string(request)?;
     let mut tx = pool.begin().await?;
     let number = sqlx::query_scalar!(
         "UPDATE jobs SET next_run_number = next_run_number + 1 WHERE id = ?
@@ -70,9 +84,9 @@ pub async fn busy_jobs(pool: &SqlitePool) -> Result<Vec<i64>> {
     Ok(ids)
 }
 
-/// Marks a queued run as running, so only one dispatcher pass starts it. Returns the job, its run
-/// number and the commit the run asked for, or nothing if the run was no longer queued.
-pub async fn claim(pool: &SqlitePool, run_id: i64) -> Result<Option<(i64, i64, Option<String>)>> {
+/// Marks a queued run as running, so only one dispatcher pass starts it. Returns the job, the run
+/// number and what the run asked for, or nothing if the run was no longer queued.
+pub async fn claim(pool: &SqlitePool, run_id: i64) -> Result<Option<(i64, i64, Request)>> {
     let claimed = sqlx::query!(
         "UPDATE runs SET status = 'running', started_at = ?
          WHERE id = ? AND status = 'queued' RETURNING job_id, number, trigger_detail",
@@ -82,12 +96,12 @@ pub async fn claim(pool: &SqlitePool, run_id: i64) -> Result<Option<(i64, i64, O
     .fetch_optional(pool)
     .await?;
     Ok(claimed.map(|row| {
-        let version = row
+        let request = row
             .trigger_detail
             .as_deref()
-            .and_then(|detail| serde_json::from_str::<serde_json::Value>(detail).ok())
-            .and_then(|detail| detail["version"].as_str().map(str::to_string));
-        (row.job_id, row.number, version)
+            .and_then(|detail| serde_json::from_str(detail).ok())
+            .unwrap_or_default();
+        (row.job_id, row.number, request)
     }))
 }
 
@@ -205,6 +219,24 @@ pub async fn steps(pool: &SqlitePool, run_id: i64) -> Result<Vec<StepRow>> {
         StepRow,
         "SELECT idx, name, status, started_at, finished_at FROM run_steps
          WHERE run_id = ? ORDER BY idx",
+        run_id
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+#[derive(Debug)]
+pub struct ParamRow {
+    pub name: String,
+    pub value: String,
+}
+
+/// The params a run used, with secret values as `***`.
+pub async fn params(pool: &SqlitePool, run_id: i64) -> Result<Vec<ParamRow>> {
+    let rows = sqlx::query_as!(
+        ParamRow,
+        "SELECT name, value FROM run_params WHERE run_id = ? ORDER BY name",
         run_id
     )
     .fetch_all(pool)

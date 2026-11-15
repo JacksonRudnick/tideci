@@ -294,3 +294,70 @@ pub async fn versions(pool: &SqlitePool, job_id: i64) -> Result<Vec<VersionRow>>
     .await?;
     Ok(rows)
 }
+
+#[derive(Debug)]
+pub struct EnvRow {
+    pub key: String,
+    pub value: String,
+    pub is_secret: bool,
+}
+
+#[derive(Debug)]
+pub struct OverrideRow {
+    pub name: String,
+    pub value: String,
+    pub is_secret: bool,
+}
+
+/// Saves an env var for the job's commands, replacing any with the same key.
+pub async fn add_env(pool: &SqlitePool, job_id: i64, env: &EnvRow) -> Result<()> {
+    sqlx::query!(
+        "INSERT OR REPLACE INTO job_env (job_id, key, value, is_secret) VALUES (?, ?, ?, ?)",
+        job_id,
+        env.key,
+        env.value,
+        env.is_secret
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Saves a param override, replacing any with the same name.
+pub async fn add_override(pool: &SqlitePool, job_id: i64, o: &OverrideRow) -> Result<()> {
+    sqlx::query!(
+        "INSERT OR REPLACE INTO job_param_overrides (job_id, name, value, is_secret)
+         VALUES (?, ?, ?, ?)",
+        job_id,
+        o.name,
+        o.value,
+        o.is_secret
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn env(pool: &SqlitePool, job_id: i64) -> Result<Vec<EnvRow>> {
+    let rows = sqlx::query_as!(
+        EnvRow,
+        "SELECT key, value, is_secret AS \"is_secret: bool\" FROM job_env WHERE job_id = ?
+         ORDER BY key",
+        job_id
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+pub async fn overrides(pool: &SqlitePool, job_id: i64) -> Result<Vec<OverrideRow>> {
+    let rows = sqlx::query_as!(
+        OverrideRow,
+        "SELECT name, value, is_secret AS \"is_secret: bool\" FROM job_param_overrides
+         WHERE job_id = ? ORDER BY name",
+        job_id
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}

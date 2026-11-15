@@ -25,8 +25,8 @@ pub struct Claimed {
     pub run_id: i64,
     pub job_id: i64,
     pub number: i64,
-    /// The commit a one-off run asked for, if any.
-    pub version: Option<String>,
+    /// What the run asked for: a one-off commit and params.
+    pub request: runs::Request,
 }
 
 /// Runs a claimed run to its final status and records it. Anything that stops the run before its
@@ -87,7 +87,11 @@ fn run_job(
     };
 
     // A one-off run's commit wins over the pin, and either wins over the branch tip.
-    let wanted = run.version.clone().or_else(|| job.pinned_commit.clone());
+    let wanted = run
+        .request
+        .version
+        .clone()
+        .or_else(|| job.pinned_commit.clone());
     let (fetched, version) = match git::fetch(
         job_dir,
         &job.repo_url,
@@ -164,11 +168,49 @@ fn run_job(
         .collect();
     let _ = handle.block_on(jobs::save_params(pool, job.id, &defaults));
 
-    let params = match merge_params(&loaded, &[]) {
+    let overrides = match handle.block_on(jobs::overrides(pool, job.id)) {
+        Ok(overrides) => overrides,
+        Err(e) => return fail(log, Outcome::Failed, e.to_string()),
+    };
+    let job_env = match handle.block_on(jobs::env(pool, job.id)) {
+        Ok(env) => env,
+        Err(e) => return fail(log, Outcome::Failed, e.to_string()),
+    };
+
+    // Param layers, lowest first (§4.2): file default, saved override, this run's value. An
+    // override for a param the file no longer defines is orphaned and ignored.
+    let mut layers: Vec<(String, String)> = overrides
+        .iter()
+        .filter(|o| loaded.params.contains_key(&o.name))
+        .map(|o| (o.name.clone(), o.value.clone()))
+        .collect();
+    layers.extend(run.request.params.clone());
+    let params = match merge_params(&loaded, &layers) {
         Ok(params) => params,
         Err(errors) => return fail(log, Outcome::Failed, errors.join("; ")),
     };
-    let saved: Vec<(String, String)> = params.clone().into_iter().collect();
+
+    // Secret values are masked from now on. A param whose secret override is in effect is stored
+    // as `***`, and so is never shown.
+    for secret in overrides
+        .iter()
+        .filter(|o| o.is_secret)
+        .map(|o| &o.value)
+        .chain(job_env.iter().filter(|e| e.is_secret).map(|e| &e.value))
+    {
+        log.hide(secret);
+    }
+    let saved: Vec<(String, String)> = params
+        .iter()
+        .map(|(name, value)| {
+            let secret = overrides.iter().any(|o| o.is_secret && &o.name == name)
+                && !run.request.params.contains_key(name);
+            (
+                name.clone(),
+                if secret { "***".into() } else { value.clone() },
+            )
+        })
+        .collect();
     let _ = handle.block_on(runs::save_params(pool, run.run_id, &saved));
 
     let workspace = job_dir.join("workspace");
@@ -185,7 +227,9 @@ fn run_job(
         env: CommandEnv {
             home: job_dir.display().to_string(),
             workdir: workspace.display().to_string(),
-            vars: vec![("GIT_SSH_COMMAND".into(), ssh.clone())],
+            vars: std::iter::once(("GIT_SSH_COMMAND".to_string(), ssh.clone()))
+                .chain(job_env.into_iter().map(|e| (e.key, e.value)))
+                .collect(),
         },
         ctx: context(&job, path, run, fetched.commit),
     };

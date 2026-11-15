@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT OR REPLACE INTO job_param_overrides (job_id, name, value, is_secret)\n         VALUES (?, ?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "a82e197df04f0c47aad71cd201250126be5beeef1b647bb6206f785015941e5f"
+}

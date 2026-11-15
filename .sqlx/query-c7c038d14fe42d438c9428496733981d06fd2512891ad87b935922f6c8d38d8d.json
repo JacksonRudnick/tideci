@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT OR REPLACE INTO job_env (job_id, key, value, is_secret) VALUES (?, ?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "c7c038d14fe42d438c9428496733981d06fd2512891ad87b935922f6c8d38d8d"
+}

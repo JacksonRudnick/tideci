@@ -564,3 +564,97 @@ fn a_never_fetched_job_fails_clearly_when_its_repo_is_gone() {
     );
     drop(daemon);
 }
+
+/// Creates a job from a repo whose `tide.lua` is `job`, with extra `create-job` arguments, and
+/// returns the data folder and the daemon's handle.
+fn job_with(test: &str, job: &str, extra: &[&str]) -> (PathBuf, Daemon) {
+    let (root, url) = setup(test, job);
+    let data = root.join("data");
+    let mut args = vec!["create-job", "game", "--repo", &url];
+    args.extend_from_slice(extra);
+    assert!(
+        dev(&data, &args).status.success(),
+        "{}",
+        text(&dev(&data, &args))
+    );
+    let daemon = Daemon::start(&data);
+    (data, daemon)
+}
+
+#[test]
+fn a_saved_override_beats_the_default_and_a_run_value_beats_the_override() {
+    let job = "return { params = { greeting = \"default\" }, steps = { { name = \"a\", run = function(ctx) log(ctx.params.greeting) end } } }\n";
+    let (data, daemon) = job_with("layers", job, &["--param", "greeting=saved"]);
+
+    let plain = queue(&data, "game");
+    wait_for_run(&data, "game", plain);
+    assert!(log_of(&data, 1, plain).contains("saved"));
+
+    let once = text(&dev(&data, &["run", "game", "--param", "greeting=once"]));
+    let once: i64 = once
+        .split("queued run #")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    wait_for_run(&data, "game", once);
+    let log = log_of(&data, 1, once);
+    assert!(log.contains("once") && !log.contains("saved"), "{log}");
+    drop(daemon);
+}
+
+#[test]
+fn job_env_reaches_every_command_and_can_override_a_default() {
+    let job = "return { steps = { { name = \"env\", run = { \"sh\", \"-c\", \"echo $FOO $GIT_SSH_COMMAND\" } } } }\n";
+    let (data, daemon) = job_with(
+        "job_env",
+        job,
+        &["--env", "FOO=bar", "--env", "GIT_SSH_COMMAND=mine"],
+    );
+
+    let number = queue(&data, "game");
+    wait_for_run(&data, "game", number);
+    let log = log_of(&data, 1, number);
+    assert!(log.contains("bar mine"), "{log}");
+    drop(daemon);
+}
+
+#[test]
+fn secret_values_are_masked_in_the_log_and_on_the_run() {
+    let job = "return { params = { token = required() }, steps = { { name = \"echo\", run = function(ctx) log(ctx.params.token) end }, { name = \"env\", run = { \"sh\", \"-c\", \"echo $API\" } } } }\n";
+    let (data, daemon) = job_with(
+        "secrets",
+        job,
+        &[
+            "--secret-param",
+            "token=s3cr3t",
+            "--secret-env",
+            "API=topsecret",
+        ],
+    );
+
+    let number = queue(&data, "game");
+    assert!(wait_for_run(&data, "game", number).contains(" passed "));
+    let log = log_of(&data, 1, number);
+    assert!(
+        !log.contains("s3cr3t") && !log.contains("topsecret"),
+        "{log}"
+    );
+    assert!(log.contains("***"), "{log}");
+    let shown = text(&dev(&data, &["show-run", "game", &number.to_string()]));
+    assert!(shown.contains("param token=***"), "{shown}");
+    drop(daemon);
+}
+
+#[test]
+fn an_override_for_a_removed_param_does_not_break_the_run() {
+    let job = "return { steps = { { name = \"a\", run = { \"true\" } } } }\n";
+    let (data, daemon) = job_with("orphan", job, &["--param", "gone=1"]);
+
+    let number = queue(&data, "game");
+    assert!(wait_for_run(&data, "game", number).contains(" passed "));
+    drop(daemon);
+}

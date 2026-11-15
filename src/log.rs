@@ -19,6 +19,13 @@ pub struct RunLog {
 }
 
 impl RunLog {
+    /// Masks `secret` in every line from now on.
+    pub fn hide(&mut self, secret: &str) {
+        if !secret.is_empty() {
+            self.secrets.push(secret.to_string());
+        }
+    }
+
     pub fn new(out: Box<dyn Write + Send>, secrets: &[String]) -> Self {
         RunLog {
             out,
