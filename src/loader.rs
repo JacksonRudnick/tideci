@@ -1,9 +1,17 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
-use mlua::{Lua, LuaOptions, MultiValue, StdLib, Table, UserData, Value};
+use std::time::{Duration, Instant};
+
+use mlua::{HookTriggers, Lua, LuaOptions, MultiValue, StdLib, Table, UserData, Value, VmState};
 
 const MEMORY_LIMIT: usize = 64 * 1024 * 1024;
+
+/// Lua instructions between checks of the hook. Small enough to stop a loop within moments.
+pub(crate) const HOOK_EVERY: u32 = 10_000;
+
+/// How long a job file may take to load before it is rejected.
+const LOAD_DEADLINE: Duration = Duration::from_secs(2);
 
 /// Marker returned by `required()`: a param with no default.
 struct Required;
@@ -159,10 +167,32 @@ const BAD_RUN: &str = "run must be a function or a non-empty list of strings";
 /// Lua error text without the traceback mlua appends to runtime errors.
 pub(crate) fn lua_err(e: mlua::Error) -> String {
     let text = e.to_string();
+    if matches!(e, mlua::Error::MemoryError(_)) {
+        return format!("Lua ran out of memory (limit {} MB)", MEMORY_LIMIT >> 20);
+    }
     text.split("\nstack traceback:")
         .next()
         .unwrap_or(&text)
         .to_string()
+}
+
+/// Makes a file that loops while it loads fail after `LOAD_DEADLINE`.
+pub(crate) fn guard_load(lua: &Lua) -> mlua::Result<()> {
+    let deadline = Instant::now() + LOAD_DEADLINE;
+    lua.set_hook(
+        HookTriggers {
+            every_nth_instruction: Some(HOOK_EVERY),
+            ..HookTriggers::new()
+        },
+        move |_, _| {
+            if Instant::now() < deadline {
+                return Ok(VmState::Continue);
+            }
+            Err(mlua::Error::RuntimeError(
+                "the file took too long to load (over 2 seconds)".into(),
+            ))
+        },
+    )
 }
 
 fn key_str(v: &Value) -> Option<String> {
@@ -345,6 +375,7 @@ fn validate(root: &Table, errors: &mut Vec<String>) -> Job {
 
 pub fn load(path: &str, source: &str) -> Result<Job, Vec<String>> {
     let lua = sandbox().map_err(|e| vec![lua_err(e)])?;
+    guard_load(&lua).map_err(|e| vec![lua_err(e)])?;
     let value: Value = lua
         .load(source)
         .set_name(format!("@{path}"))

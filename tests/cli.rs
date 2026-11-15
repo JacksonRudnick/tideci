@@ -531,3 +531,47 @@ fn a_child_that_leaves_the_group_cannot_hold_a_timed_out_run() {
         stdout(&out)
     );
 }
+
+#[test]
+fn a_runaway_step_ends_as_timed_out() {
+    let start = std::time::Instant::now();
+    let out = tide(&["run", "--timeout", "1", "tests/fixtures/spin.lua"]);
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    assert!(start.elapsed() < std::time::Duration::from_secs(15));
+    let log = stdout(&out);
+    assert!(log.contains(" step `work` timed out\n"), "{log}");
+    assert!(log.ends_with(" status: timed_out\n"), "{log}");
+}
+
+#[test]
+fn a_file_that_loops_while_loading_hits_the_load_deadline() {
+    let start = std::time::Instant::now();
+    let out = tide(&["run", "--check", "tests/fixtures/spin_load.lua"]);
+    assert_eq!(code(&out), 2, "{}", stderr(&out));
+    assert!(start.elapsed() < std::time::Duration::from_secs(15));
+    assert!(
+        stderr(&out).contains("took too long to load"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn exceeding_the_lua_memory_limit_fails_with_a_clear_error() {
+    let out = tide(&["run", "tests/fixtures/memory_hog.lua"]);
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    let log = stdout(&out);
+    assert!(
+        log.contains("step `work` failed: Lua ran out of memory (limit 64 MB)"),
+        "{log}"
+    );
+}
+
+#[test]
+fn a_user_error_that_mentions_memory_keeps_its_own_message() {
+    let out = tide(&["run", "tests/fixtures/memory_phrase.lua"]);
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    let log = stdout(&out);
+    assert!(log.contains("not enough memory for the batch"), "{log}");
+    assert!(!log.contains("Lua ran out of memory"), "{log}");
+}

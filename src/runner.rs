@@ -11,7 +11,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use mlua::{Function, Lua, MultiValue, Table, Value};
+use mlua::{Function, HookTriggers, Lua, MultiValue, Table, Value, VmState};
 
 use crate::loader::{self, Job, Run, fill};
 
@@ -446,6 +446,8 @@ struct Loaded {
 /// A fresh Lua state with the globals installed, the job file loaded again (§4.7, §7.4).
 fn load_steps(path: &str, source: &str, log: &SharedLog) -> mlua::Result<Loaded> {
     let lua = loader::sandbox()?;
+    // The run's own deadline covers loading too, so a timeout here ends as timed_out.
+    install_run_hook(&lua, log)?;
     let root: Table = lua.load(source).set_name(format!("@{path}")).eval()?;
     // Installed after the file runs, so top-level code never reaches the real commands.
     install_globals(&lua, log)?;
@@ -465,6 +467,33 @@ fn load_steps(path: &str, source: &str, log: &SharedLog) -> mlua::Result<Loaded>
         functions,
         always,
     })
+}
+
+/// Stops Lua code once the run's deadline passes or Ctrl+C is pressed, by raising an error the
+/// step returns. Each step still returns through the run loop, which records the stop.
+// shortcut: a job that catches the error with pcall inside a loop keeps running until it stops
+// itself; nothing here can end a Lua state by force.
+fn install_run_hook(lua: &Lua, log: &SharedLog) -> mlua::Result<()> {
+    let shared = Rc::clone(log);
+    lua.set_hook(
+        HookTriggers {
+            every_nth_instruction: Some(loader::HOOK_EVERY),
+            ..HookTriggers::new()
+        },
+        move |_, _| {
+            let control = shared.borrow().control;
+            match control.stop() {
+                None => Ok(VmState::Continue),
+                Some(stop) => {
+                    shared.borrow_mut().stopped = Some(stop);
+                    Err(mlua::Error::RuntimeError(format!(
+                        "run {}",
+                        stop.describe()
+                    )))
+                }
+            }
+        },
+    )
 }
 
 /// The `ctx` passed to a function step. Phase 1 has no git, runs or UI, so those are placeholders.
@@ -508,9 +537,19 @@ pub fn run(
     let loaded = match load_steps(path, source, &log) {
         Ok(loaded) => loaded,
         Err(e) => {
-            log.borrow_mut()
-                .line(&format!("cannot start run: {}", loader::lua_err(e)));
-            return finish(&log, Outcome::ConfigError);
+            let stopped = log.borrow().stopped;
+            return match stopped {
+                Some(stop) => {
+                    log.borrow_mut()
+                        .force(&format!("loading the job file {}", stop.describe()));
+                    finish(&log, stop.outcome())
+                }
+                None => {
+                    log.borrow_mut()
+                        .line(&format!("cannot start run: {}", loader::lua_err(e)));
+                    finish(&log, Outcome::ConfigError)
+                }
+            };
         }
     };
     if loaded.functions.len() != job.steps.len() {
