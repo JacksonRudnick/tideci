@@ -2,10 +2,15 @@
 //! Each message is one line of JSON. The job process runs the Lua; the supervisor owns the log.
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::io::Write;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, PartialEq)]
+use crate::loader::JobFile;
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Outcome {
     Passed,
     Failed,
@@ -14,26 +19,11 @@ pub enum Outcome {
     ConfigError,
 }
 
-impl Outcome {
-    pub fn name(&self) -> &'static str {
-        match self {
-            Outcome::Passed => "passed",
-            Outcome::Failed => "failed",
-            Outcome::TimedOut => "timed_out",
-            Outcome::Cancelled => "cancelled",
-            Outcome::ConfigError => "config_error",
-        }
-    }
-
-    /// Unknown names are a failure, since the job process only sends names it knows.
-    pub fn from_name(name: &str) -> Outcome {
-        match name {
-            "passed" => Outcome::Passed,
-            "timed_out" => Outcome::TimedOut,
-            "cancelled" => Outcome::Cancelled,
-            "config_error" => Outcome::ConfigError,
-            _ => Outcome::Failed,
-        }
+/// The snake_case name the log and the wire both use.
+impl fmt::Display for Outcome {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let name = serde_json::to_string(self).map_err(|_| fmt::Error)?;
+        f.write_str(name.trim_matches('"'))
     }
 }
 
@@ -65,11 +55,11 @@ impl Stop {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "message", rename_all = "snake_case")]
 pub enum ToJob {
-    /// The first message: the job to run, with its final params.
+    /// The first message: the job to run, with its final params and the `HOME` its commands get.
     Run {
-        path: String,
-        source: String,
+        file: JobFile,
         params: BTreeMap<String, String>,
+        home: String,
     },
     /// Sent at most once, when the run must stop.
     Stop { stop: Stop },
@@ -83,8 +73,31 @@ pub enum FromJob {
     Line { text: String },
     /// A line that must print even past the log cap, such as a failure.
     Force { text: String },
+    /// A command started in its own process group, which the supervisor must kill if it has to
+    /// end the run without the job's help.
+    GroupStarted { group: i32 },
+    /// That command has been reaped, so its group id may be reused.
+    GroupEnded { group: i32 },
     /// The steps have finished and `always` is about to run.
     StepsDone,
-    /// The last message: the final outcome, by name.
-    Status { outcome: String },
+    /// The last message: the final outcome.
+    Status { outcome: Outcome },
+}
+
+/// Writes one event for the supervisor, as a line of JSON on stdout.
+pub fn emit(event: &FromJob) {
+    let mut out = std::io::stdout().lock();
+    if let Ok(text) = serde_json::to_string(event) {
+        let _ = writeln!(out, "{text}");
+        let _ = out.flush();
+    }
+}
+
+pub fn line(text: String) {
+    emit(&FromJob::Line { text });
+}
+
+/// Like `line`, but printed even past the log cap, such as a failure.
+pub fn print_past_cap(text: String) {
+    emit(&FromJob::Force { text });
 }

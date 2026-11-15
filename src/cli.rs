@@ -3,14 +3,25 @@ use std::process::exit;
 
 use clap::{Parser, Subcommand};
 
-use crate::loader;
+use crate::loader::{self, JobFile};
+use crate::params::merge_params;
 use crate::protocol::Outcome;
 use crate::runner;
 use crate::supervisor;
 
-/// Exit codes for `tide run`: 0 passed, 1 a step failed, 2 the job could not start.
-const FAILED: i32 = 1;
+/// Exit code for a job file that cannot be loaded or started. It matches `Outcome::ConfigError`.
 const CONFIG_ERROR: i32 = 2;
+
+/// Exit codes for `tide run`, one per final status.
+fn exit_code(outcome: Outcome) -> i32 {
+    match outcome {
+        Outcome::Passed => 0,
+        Outcome::Failed => 1,
+        Outcome::ConfigError => CONFIG_ERROR,
+        Outcome::TimedOut => 3,
+        Outcome::Cancelled => 4,
+    }
+}
 
 #[derive(Parser)]
 #[command(name = "tide", version, about = "A simple CLI for TideCI")]
@@ -61,15 +72,17 @@ pub fn run() {
             let path = file.display().to_string();
             let source = std::fs::read_to_string(&file)
                 .unwrap_or_else(|e| fail(CONFIG_ERROR, format!("{path}: {e}")));
-            let job = loader::load(&path, &source)
-                .unwrap_or_else(|errors| fail(CONFIG_ERROR, errors.join("\n")));
+            let file = JobFile { path, source };
+            let path = &file.path;
+            let job =
+                loader::load(&file).unwrap_or_else(|errors| fail(CONFIG_ERROR, errors.join("\n")));
             if check {
                 print!("{job}");
                 return;
             }
             let secrets = parse_overrides("--secret-param", &secret_params);
             let overrides = [parse_overrides("--param", &params), secrets.clone()].concat();
-            let values = runner::merge_params(&job, &overrides).unwrap_or_else(|errors| {
+            let values = merge_params(&job, &overrides).unwrap_or_else(|errors| {
                 fail(
                     CONFIG_ERROR,
                     errors
@@ -81,10 +94,9 @@ pub fn run() {
             });
             let secret_values: Vec<String> = secrets.into_iter().map(|(_, value)| value).collect();
             let timeout = std::time::Duration::from_secs(u64::from(timeout));
-            match supervisor::run(&path, &source, &values, &secret_values, timeout) {
-                Outcome::Passed => {}
-                Outcome::Failed | Outcome::TimedOut | Outcome::Cancelled => exit(FAILED),
-                Outcome::ConfigError => exit(CONFIG_ERROR),
+            match exit_code(supervisor::run(&file, &values, &secret_values, timeout)) {
+                0 => {}
+                code => exit(code),
             }
         }
         Command::Serve => println!("Serve"),

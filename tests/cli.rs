@@ -281,7 +281,7 @@ fn log_lines_are_numbered_and_timestamped() {
             "{line}"
         );
     }
-    assert!(log.contains("$ echo fetching main\n"), "{log}");
+    assert!(log.contains("$ echo 'fetching main'\n"), "{log}");
 }
 
 #[test]
@@ -454,7 +454,7 @@ fn a_step_past_the_timeout_ends_as_timed_out_and_always_still_runs() {
         "1",
         "tests/fixtures/sleep_with_cleanup.lua",
     ]);
-    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    assert_eq!(code(&out), 3, "{}", stderr(&out));
     assert!(start.elapsed() < std::time::Duration::from_secs(20));
     let log = stdout(&out);
     assert!(log.contains(" step `work` timed out\n"), "{log}");
@@ -466,7 +466,7 @@ fn a_step_past_the_timeout_ends_as_timed_out_and_always_still_runs() {
 #[test]
 fn background_children_do_not_survive_a_timeout() {
     let out = tide(&["run", "--timeout", "1", "tests/fixtures/background.lua"]);
-    assert_eq!(code(&out), 1, "{}", stdout(&out));
+    assert_eq!(code(&out), 3, "{}", stdout(&out));
     let left = Command::new("pgrep")
         .args(["-f", "sleep 4041[78]"])
         .output()
@@ -507,7 +507,7 @@ fn ctrl_c_cancels_the_run_and_always_still_runs() {
         .expect("kill runs");
     std::io::Read::read_to_string(&mut reader, &mut log).expect("read log");
     let status = child.wait().expect("tide exits");
-    assert_eq!(status.code(), Some(1), "{log}");
+    assert_eq!(status.code(), Some(4), "{log}");
     assert!(start.elapsed() < std::time::Duration::from_secs(20));
     assert!(log.contains(" step `work` cancelled\n"), "{log}");
     assert!(log.contains(" always cancelled work\n"), "{log}");
@@ -523,7 +523,7 @@ fn a_child_that_leaves_the_group_cannot_hold_a_timed_out_run() {
         .args(["-f", "sleep 40419"])
         .status()
         .expect("pkill runs");
-    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    assert_eq!(code(&out), 3, "{}", stderr(&out));
     assert!(start.elapsed() < std::time::Duration::from_secs(15));
     assert!(
         stdout(&out).ends_with(" status: timed_out\n"),
@@ -536,7 +536,7 @@ fn a_child_that_leaves_the_group_cannot_hold_a_timed_out_run() {
 fn a_runaway_step_ends_as_timed_out() {
     let start = std::time::Instant::now();
     let out = tide(&["run", "--timeout", "1", "tests/fixtures/spin.lua"]);
-    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    assert_eq!(code(&out), 3, "{}", stderr(&out));
     assert!(start.elapsed() < std::time::Duration::from_secs(15));
     let log = stdout(&out);
     assert!(log.contains(" step `work` timed out\n"), "{log}");
@@ -580,7 +580,7 @@ fn a_user_error_that_mentions_memory_keeps_its_own_message() {
 fn a_job_that_catches_its_stop_is_killed_and_times_out() {
     let start = std::time::Instant::now();
     let out = tide(&["run", "--timeout", "1", "tests/fixtures/pcall_escape.lua"]);
-    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    assert_eq!(code(&out), 3, "{}", stderr(&out));
     assert!(start.elapsed() < std::time::Duration::from_secs(20));
     let log = stdout(&out);
     assert!(log.contains("the run did not stop in time"), "{log}");
@@ -602,7 +602,7 @@ fn ctrl_c_ends_a_job_that_catches_its_stop() {
         .status()
         .expect("kill runs");
     let out = child.wait_with_output().expect("tide exits");
-    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    assert_eq!(code(&out), 4, "{}", stderr(&out));
     assert!(start.elapsed() < std::time::Duration::from_secs(20));
     assert!(
         stdout(&out).ends_with(" status: cancelled\n"),
@@ -612,7 +612,7 @@ fn ctrl_c_ends_a_job_that_catches_its_stop() {
 }
 
 #[test]
-fn a_second_ctrl_c_kills_the_job_and_exits_at_once() {
+fn a_second_ctrl_c_on_a_stuck_job_exits_cancelled_at_once() {
     let start = std::time::Instant::now();
     let child = Command::new(env!("CARGO_BIN_EXE_tide"))
         .args(["run", "tests/fixtures/pcall_escape.lua"])
@@ -629,6 +629,195 @@ fn a_second_ctrl_c_kills_the_job_and_exits_at_once() {
         std::thread::sleep(std::time::Duration::from_millis(300));
     }
     let out = child.wait_with_output().expect("tide exits");
-    assert_eq!(code(&out), 130);
+    assert_eq!(code(&out), 4);
     assert!(start.elapsed() < std::time::Duration::from_secs(10));
+}
+
+fn running(pattern: &str) -> bool {
+    Command::new("pgrep")
+        .args(["-f", pattern])
+        .output()
+        .expect("pgrep runs")
+        .status
+        .success()
+}
+
+/// Starts `tide run` on `fixture` and waits until its log shows `line`, so a signal is never sent
+/// before the command it targets is running.
+fn spawn_until(fixture: &str, line: &str) -> (std::process::Child, String, impl std::io::BufRead) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tide"))
+        .args(["run", fixture])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn tide");
+    let mut reader = std::io::BufReader::new(child.stdout.take().expect("piped stdout"));
+    let mut log = String::new();
+    while !log.contains(line) {
+        let before = log.len();
+        std::io::BufRead::read_line(&mut reader, &mut log).expect("read log");
+        assert!(log.len() > before, "tide exited before `{line}`:\n{log}");
+    }
+    (child, log, reader)
+}
+
+fn interrupt(child: &std::process::Child) {
+    Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .expect("kill runs");
+}
+
+#[test]
+fn two_ctrl_c_kill_every_command_and_exit_cancelled() {
+    let (mut child, mut log, mut reader) =
+        spawn_until("tests/fixtures/always_sleep.lua", "$ sleep 40421");
+    for _ in 0..2 {
+        interrupt(&child);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+    std::io::Read::read_to_string(&mut reader, &mut log).expect("read log");
+    let status = child.wait().expect("tide exits");
+    assert_eq!(status.code(), Some(4), "{log}");
+    assert!(log.ends_with(" status: cancelled\n"), "{log}");
+    assert!(!running("sleep 40421"), "a command was left running");
+}
+
+#[test]
+fn exit_codes_tell_the_final_statuses_apart() {
+    assert_eq!(code(&tide(&["run", "tests/fixtures/always_pass.lua"])), 0);
+    assert_eq!(code(&tide(&["run", "tests/fixtures/failing_build.lua"])), 1);
+    assert_eq!(code(&tide(&["run", "tests/fixtures/bad_run.lua"])), 2);
+    let out = tide(&["run", "--timeout", "1", "tests/fixtures/spin.lua"]);
+    assert_eq!(code(&out), 3, "{}", stdout(&out));
+}
+
+#[test]
+fn each_run_gets_a_fresh_home_that_is_removed_afterwards() {
+    let out = tide(&["run", "tests/fixtures/home_probe.lua"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let log = stdout(&out);
+    let home = home_of(&log);
+    assert_ne!(
+        Some(home.as_str()),
+        std::env::current_dir().unwrap().to_str()
+    );
+    assert!(!std::path::Path::new(&home).exists(), "{home} was kept");
+    let vars: Vec<&str> = log
+        .lines()
+        .filter_map(|l| l.splitn(3, ' ').nth(2))
+        .filter_map(|l| l.split_once('=').map(|(k, _)| k))
+        .filter(|k| k.chars().all(|c| c.is_ascii_uppercase()))
+        .collect();
+    assert!(vars.contains(&"HOME") && vars.contains(&"PATH"), "{log}");
+}
+
+fn home_of(log: &str) -> String {
+    let line = log
+        .lines()
+        .find(|l| l.contains(" home="))
+        .expect("home line");
+    line.split(" home=").nth(1).unwrap().to_string()
+}
+
+#[test]
+fn the_home_is_removed_when_the_run_times_out() {
+    let out = tide(&["run", "--timeout", "1", "tests/fixtures/home_timeout.lua"]);
+    assert_eq!(code(&out), 3, "{}", stdout(&out));
+    let home = home_of(&stdout(&out));
+    assert!(!std::path::Path::new(&home).exists(), "{home} was kept");
+}
+
+#[test]
+fn ctx_job_path_is_the_path_given_on_the_command_line() {
+    let out = tide(&["run", "tests/fixtures/job_path.lua"]);
+    assert!(
+        stdout(&out).contains(" path is tests/fixtures/job_path.lua name is job_path\n"),
+        "{}",
+        stdout(&out)
+    );
+}
+
+#[test]
+fn the_command_echo_quotes_only_arguments_that_need_it() {
+    let out = tide(&["run", "tests/fixtures/echo_quoting.lua"]);
+    assert!(
+        stdout(&out)
+            .contains(" $ echo plain-arg_1.2/x=y:z,+@% 'two words' '' 'it'\\''s' 'a;b' '$HOME'\n"),
+        "{}",
+        stdout(&out)
+    );
+}
+
+#[test]
+fn a_param_with_spaces_and_a_semicolon_stays_one_argument() {
+    let out = tide(&[
+        "run",
+        "tests/fixtures/param_injection.lua",
+        "--param",
+        "msg=a b; touch pwned",
+    ]);
+    let log = stdout(&out);
+    assert!(log.contains(" argc=1\n"), "{log}");
+    assert!(log.contains(" arg=a b; touch pwned\n"), "{log}");
+    assert!(!std::path::Path::new("pwned").exists());
+}
+
+#[test]
+fn placeholders_fill_inside_arguments_and_values_are_not_expanded_again() {
+    let out = tide(&["run", "tests/fixtures/placeholder_edges.lua"]);
+    assert!(
+        stdout(&out).contains(" -m=a b; rm {{msg}}! stray}}end 11 pre 1 post\n"),
+        "{}",
+        stdout(&out)
+    );
+}
+
+#[test]
+fn placeholder_mistakes_are_named_by_check() {
+    assert!(check_errors("empty_placeholder").contains("unknown param ``"));
+    assert!(check_errors("open_placeholder").contains("`{{` is never closed"));
+}
+
+#[test]
+fn output_without_newlines_is_split_into_bounded_lines() {
+    let out = tide(&["run", "tests/fixtures/long_line.lua"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let x_lines: Vec<String> = stdout(&out)
+        .lines()
+        .filter_map(|l| l.splitn(3, ' ').nth(2))
+        .filter(|t| t.starts_with('x'))
+        .map(str::to_string)
+        .collect();
+    assert!(x_lines.len() > 1);
+    assert!(x_lines.iter().all(|t| t.len() <= 64 * 1024));
+    assert_eq!(x_lines.iter().map(String::len).sum::<usize>(), 200_000);
+}
+
+#[test]
+fn an_empty_secret_masks_nothing() {
+    let out = tide(&[
+        "run",
+        "tests/fixtures/secret.lua",
+        "--secret-param",
+        "token=",
+    ]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(stdout(&out).contains(" token is \n"), "{}", stdout(&out));
+}
+
+#[test]
+fn timestamps_are_utc_iso_8601() {
+    let out = tide(&["run", "tests/fixtures/always_pass.lua"]);
+    let log = stdout(&out);
+    let stamp = log.split(' ').nth(1).expect("a timestamp");
+    let digits = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
+    let (date, time) = stamp.trim_end_matches('Z').split_once('T').expect("T");
+    let d: Vec<&str> = date.split('-').collect();
+    let t: Vec<&str> = time.split(':').collect();
+    assert!(stamp.ends_with('Z') && digits(d[0], 4) && digits(d[1], 2) && digits(d[2], 2));
+    assert!(
+        digits(t[0], 2) && digits(t[1], 2) && digits(t[2], 2),
+        "{stamp}"
+    );
 }

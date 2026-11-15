@@ -3,25 +3,26 @@
 //! the log: numbering, timestamps, secret masking and the size cap.
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::loader::JobFile;
+use crate::mask::mask;
+use crate::poll::{DRAIN, Polled, poll};
+use crate::process::kill_group;
 use crate::protocol::{FromJob, Outcome, Stop, ToJob};
 use crate::runner::ALWAYS_GRACE;
 
 /// Largest run log written to the terminal before it is cut off.
 const LOG_CAP: usize = 50 * 1024 * 1024;
-
-/// How often the job's events and the deadline and cancel flag are checked.
-const POLL: Duration = Duration::from_millis(50);
-
-/// After a kill, how long events already sent by the job are still printed.
-const DRAIN: Duration = Duration::from_secs(1);
 
 /// After a stop, how long the steps have to wind down before the job process is killed.
 const STEP_GRACE: Duration = Duration::from_secs(5);
@@ -32,26 +33,18 @@ const KILL_SLACK: Duration = Duration::from_secs(5);
 /// Set by Ctrl+C or SIGTERM.
 static CANCEL: AtomicBool = AtomicBool::new(false);
 
-/// The process group of the running job process, or 0 when none is running.
-static JOB_GROUP: AtomicI32 = AtomicI32::new(0);
+/// Set by a second Ctrl+C or SIGTERM: kill the run now, for a job that ignores stops.
+static FORCE_STOP: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_interrupt(_signal: libc::c_int) {
-    // A second interrupt kills the job process and exits at once, for a job that ignores stops.
     if CANCEL.swap(true, Ordering::SeqCst) {
-        let group = JOB_GROUP.load(Ordering::SeqCst);
-        // SAFETY: killpg and _exit are async-signal-safe, and the group is one this process made.
-        unsafe {
-            if group > 0 {
-                libc::killpg(group, libc::SIGKILL);
-            }
-            libc::_exit(130)
-        }
+        FORCE_STOP.store(true, Ordering::SeqCst);
     }
 }
 
 /// Makes Ctrl+C and SIGTERM cancel the run instead of killing `tide` at once.
 pub fn install_cancel_handler() {
-    // SAFETY: the handler only touches atomics and calls async-signal-safe functions.
+    // SAFETY: the handler only touches atomics, which is async-signal-safe.
     unsafe {
         let handler = on_interrupt as *const () as libc::sighandler_t;
         libc::signal(libc::SIGINT, handler);
@@ -59,32 +52,63 @@ pub fn install_cancel_handler() {
     }
 }
 
-/// Runs a job with the given final params, stopping it at `timeout` or on Ctrl+C.
+/// A fresh, empty `HOME` for the run's commands, readable only by this user.
+fn make_home() -> io::Result<PathBuf> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let home = std::env::temp_dir().join(format!("tide-home-{}-{nanos}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&home)?;
+    Ok(home)
+}
+
+/// Runs a job with the given final params, stopping it at `timeout` or on Ctrl+C. The commands'
+/// `HOME` is removed when the run ends, however it ends.
 pub fn run(
-    path: &str,
-    source: &str,
+    file: &JobFile,
     params: &BTreeMap<String, String>,
     secrets: &[String],
     timeout: Duration,
 ) -> Outcome {
     let mut printer = Printer::new(secrets);
+    let outcome = match make_home() {
+        Ok(home) => {
+            let outcome = supervise(file, params, &home, &mut printer, timeout);
+            let _ = fs::remove_dir_all(&home);
+            outcome
+        }
+        Err(e) => {
+            printer.print_past_cap(&format!("cannot create the run's home folder: {e}"));
+            Outcome::Failed
+        }
+    };
+    printer.status(&outcome);
+    outcome
+}
+
+/// Starts the job process and follows it to the end, killing it if it will not stop.
+fn supervise(
+    file: &JobFile,
+    params: &BTreeMap<String, String>,
+    home: &Path,
+    printer: &mut Printer,
+    timeout: Duration,
+) -> Outcome {
     let mut child = match spawn_job() {
         Ok(child) => child,
         Err(e) => {
-            printer.force(&format!("cannot start the job process: {e}"));
-            printer.status(&Outcome::Failed);
+            printer.print_past_cap(&format!("cannot start the job process: {e}"));
             return Outcome::Failed;
         }
     };
     let mut stdin = child.stdin.take().expect("job stdin is piped");
     let stdout = child.stdout.take().expect("job stdout is piped");
-    JOB_GROUP.store(child.id() as i32, Ordering::SeqCst);
     send(
         &mut stdin,
         &ToJob::Run {
-            path: path.into(),
-            source: source.into(),
+            file: file.clone(),
             params: params.clone(),
+            home: home.display().to_string(),
         },
     );
 
@@ -110,10 +134,9 @@ pub fn run(
         }
     });
 
+    let mut state = JobState::default();
     let deadline = Instant::now() + timeout;
     let mut stop: Option<(Stop, Instant)> = None;
-    let mut steps_done: Option<Instant> = None;
-    let mut status: Option<Outcome> = None;
     let mut killed = false;
     loop {
         if stop.is_none() {
@@ -131,64 +154,83 @@ pub fn run(
         }
         // Once the steps are done, `always` gets its grace; before that, the steps get
         // STEP_GRACE after a stop. A job that ignores both is killed.
-        let kill_at = match (steps_done, stop) {
+        let kill_at = match (state.steps_done, stop) {
             (Some(done), _) => Some(done + ALWAYS_GRACE + KILL_SLACK),
             (None, Some((_, at))) => Some(at + STEP_GRACE),
             (None, None) => None,
         };
-        if kill_at.is_some_and(|at| Instant::now() >= at) {
-            // SAFETY: killpg only signals the group this process started, whose id is its pid.
-            unsafe {
-                libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
-            }
+        let forced = FORCE_STOP.load(Ordering::SeqCst);
+        if forced || kill_at.is_some_and(|at| Instant::now() >= at) {
+            state.forced = forced;
+            kill_run(&child, &state.groups);
             killed = true;
-            printer.force("the run did not stop in time, so its job process was killed");
+            let why = match forced {
+                true => "the run was interrupted twice",
+                false => "the run did not stop in time",
+            };
+            printer.print_past_cap(&format!("{why}, so its job process was killed"));
             // Events the job sent before it died still belong in the log.
             let until = Instant::now() + DRAIN;
             while Instant::now() < until {
-                match rx.recv_timeout(POLL) {
-                    Ok(event) => handle(event, &mut printer, &mut steps_done, &mut status),
-                    Err(RecvTimeoutError::Timeout) => {}
-                    Err(RecvTimeoutError::Disconnected) => break,
+                match poll(&rx) {
+                    Polled::Item(event) => state.handle(event, printer),
+                    Polled::Idle => {}
+                    Polled::Closed => break,
                 }
             }
             break;
         }
-        match rx.recv_timeout(POLL) {
-            Ok(event) => handle(event, &mut printer, &mut steps_done, &mut status),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+        match poll(&rx) {
+            Polled::Item(event) => state.handle(event, printer),
+            Polled::Idle => {}
+            Polled::Closed => break,
         }
     }
-    JOB_GROUP.store(0, Ordering::SeqCst);
     let exit = child.wait();
 
-    let outcome = match (status, stop, killed) {
-        (Some(outcome), _, _) => outcome,
-        (None, Some((reason, _)), _) => reason.outcome(),
-        (None, None, true) => Outcome::Failed,
-        (None, None, false) => {
+    match (state.status, state.forced, stop, killed) {
+        (Some(outcome), _, _, _) => outcome,
+        (None, true, _, _) => Outcome::Cancelled,
+        (None, false, Some((reason, _)), _) => reason.outcome(),
+        (None, false, None, true) => Outcome::Failed,
+        (None, false, None, false) => {
             let how = exit.map_or_else(|e| e.to_string(), |s| s.to_string());
-            printer.force(&format!("the job process ended unexpectedly ({how})"));
+            printer.print_past_cap(&format!("the job process ended unexpectedly ({how})"));
             Outcome::Failed
         }
-    };
-    printer.status(&outcome);
-    outcome
+    }
 }
 
-fn handle(
-    event: FromJob,
-    printer: &mut Printer,
-    steps_done: &mut Option<Instant>,
-    status: &mut Option<Outcome>,
-) {
-    match event {
-        FromJob::Line { text } => printer.line(&text),
-        FromJob::Force { text } => printer.force(&text),
-        FromJob::StepsDone => *steps_done = Some(Instant::now()),
-        FromJob::Status { outcome } => *status = Some(Outcome::from_name(&outcome)),
+/// What the supervisor has learned from the job's events.
+#[derive(Default)]
+struct JobState {
+    steps_done: Option<Instant>,
+    status: Option<Outcome>,
+    /// The process groups of the commands running now.
+    groups: Vec<i32>,
+    forced: bool,
+}
+
+impl JobState {
+    fn handle(&mut self, event: FromJob, printer: &mut Printer) {
+        match event {
+            FromJob::Line { text } => printer.line(&text),
+            FromJob::Force { text } => printer.print_past_cap(&text),
+            FromJob::GroupStarted { group } => self.groups.push(group),
+            FromJob::GroupEnded { group } => self.groups.retain(|g| *g != group),
+            FromJob::StepsDone => self.steps_done = Some(Instant::now()),
+            FromJob::Status { outcome } => self.status = Some(outcome),
+        }
     }
+}
+
+/// Kills the job process's group and every command group it reported, so nothing the run started
+/// outlives it. The job process is reaped by the caller's `wait`.
+fn kill_run(job: &Child, command_groups: &[i32]) {
+    for group in command_groups {
+        kill_group(*group);
+    }
+    kill_group(job.id() as i32);
 }
 
 /// `tide exec-job`, in its own process group, with its stdin and stdout piped to the run.
@@ -246,7 +288,7 @@ impl Printer {
     }
 
     /// Writes a line even past the cap, so failures keep their cause after the cap is reached.
-    fn force(&mut self, text: &str) {
+    fn print_past_cap(&mut self, text: &str) {
         let line = self.format(text);
         println!("{line}");
     }
@@ -254,23 +296,13 @@ impl Printer {
     /// Writes the final status, unmasked: fixed text that never carries a secret.
     fn status(&mut self, outcome: &Outcome) {
         self.lines += 1;
-        println!("{:04} {} status: {}", self.lines, now(), outcome.name());
+        println!("{:04} {} status: {}", self.lines, now(), outcome);
     }
 
     fn format(&mut self, text: &str) -> String {
         self.lines += 1;
         format!("{:04} {} {}", self.lines, now(), mask(text, &self.secrets))
     }
-}
-
-/// Replaces each secret value in `text` with `***`. Empty values are skipped.
-fn mask(text: &str, secrets: &[String]) -> String {
-    secrets
-        .iter()
-        .filter(|secret| !secret.is_empty())
-        .fold(text.to_string(), |text, secret| {
-            text.replace(secret.as_str(), "***")
-        })
 }
 
 fn now() -> String {
@@ -300,23 +332,4 @@ fn utc_timestamp(secs: u64) -> String {
         rem % 3600 / 60,
         rem % 60
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{mask, utc_timestamp};
-
-    #[test]
-    fn timestamps_are_utc_iso_8601() {
-        assert_eq!(utc_timestamp(0), "1970-01-01T00:00:00Z");
-        assert_eq!(utc_timestamp(1_763_000_000), "2025-11-13T02:13:20Z");
-        assert_eq!(utc_timestamp(951_782_400), "2000-02-29T00:00:00Z");
-    }
-
-    #[test]
-    fn secrets_are_masked_and_empty_ones_are_ignored() {
-        let secrets = ["hunter2".to_string(), String::new()];
-        assert_eq!(mask("a hunter2 b", &secrets), "a *** b");
-        assert_eq!(mask("abc", &secrets), "abc");
-    }
 }

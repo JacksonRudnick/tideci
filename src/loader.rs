@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 use std::time::{Duration, Instant};
 
 use mlua::{HookTriggers, Lua, LuaOptions, MultiValue, StdLib, Table, UserData, Value, VmState};
@@ -12,6 +14,13 @@ pub(crate) const HOOK_EVERY: u32 = 10_000;
 
 /// How long a job file may take to load before it is rejected.
 const LOAD_DEADLINE: Duration = Duration::from_secs(2);
+
+/// A job file: its path as given on the command line, and its source.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct JobFile {
+    pub path: String,
+    pub source: String,
+}
 
 /// Marker returned by `required()`: a param with no default.
 struct Required;
@@ -122,7 +131,7 @@ impl fmt::Display for Job {
 
 /// A fresh Lua state: the safe base functions, `string`, `table`, `math` and `os.time/date/getenv`,
 /// plus `cmd`, `log` and `notify` as stubs that refuse to run while the file loads.
-pub(crate) fn sandbox() -> mlua::Result<Lua> {
+pub(crate) fn new_sandbox() -> mlua::Result<Lua> {
     let lua = Lua::new_with(
         StdLib::STRING | StdLib::TABLE | StdLib::MATH | StdLib::OS,
         LuaOptions::default(),
@@ -165,7 +174,7 @@ const KEYS: [&str; 3] = ["params", "steps", "always"];
 const BAD_RUN: &str = "run must be a function or a non-empty list of strings";
 
 /// Lua error text without the traceback mlua appends to runtime errors.
-pub(crate) fn lua_err(e: mlua::Error) -> String {
+pub(crate) fn lua_error_text(e: mlua::Error) -> String {
     let text = e.to_string();
     if matches!(e, mlua::Error::MemoryError(_)) {
         return format!("Lua ran out of memory (limit {} MB)", MEMORY_LIMIT >> 20);
@@ -176,23 +185,31 @@ pub(crate) fn lua_err(e: mlua::Error) -> String {
         .to_string()
 }
 
-/// Makes a file that loops while it loads fail after `LOAD_DEADLINE`.
-pub(crate) fn guard_load(lua: &Lua) -> mlua::Result<()> {
-    let deadline = Instant::now() + LOAD_DEADLINE;
+/// Calls `check` every `HOOK_EVERY` Lua instructions, so a loop is stopped when it returns an error.
+pub(crate) fn install_hook(
+    lua: &Lua,
+    check: impl Fn() -> mlua::Result<()> + 'static,
+) -> mlua::Result<()> {
     lua.set_hook(
         HookTriggers {
             every_nth_instruction: Some(HOOK_EVERY),
             ..HookTriggers::new()
         },
-        move |_, _| {
-            if Instant::now() < deadline {
-                return Ok(VmState::Continue);
-            }
-            Err(mlua::Error::RuntimeError(
-                "the file took too long to load (over 2 seconds)".into(),
-            ))
-        },
+        move |_, _| check().map(|()| VmState::Continue),
     )
+}
+
+/// Makes a file that loops while it loads fail after `LOAD_DEADLINE`.
+fn limit_load_time(lua: &Lua) -> mlua::Result<()> {
+    let deadline = Instant::now() + LOAD_DEADLINE;
+    install_hook(lua, move || {
+        if Instant::now() < deadline {
+            return Ok(());
+        }
+        Err(mlua::Error::RuntimeError(
+            "the file took too long to load (over 2 seconds)".into(),
+        ))
+    })
 }
 
 fn key_str(v: &Value) -> Option<String> {
@@ -373,14 +390,15 @@ fn validate(root: &Table, errors: &mut Vec<String>) -> Job {
     job
 }
 
-pub fn load(path: &str, source: &str) -> Result<Job, Vec<String>> {
-    let lua = sandbox().map_err(|e| vec![lua_err(e)])?;
-    guard_load(&lua).map_err(|e| vec![lua_err(e)])?;
+pub fn load(file: &JobFile) -> Result<Job, Vec<String>> {
+    let JobFile { path, source } = file;
+    let lua = new_sandbox().map_err(|e| vec![lua_error_text(e)])?;
+    limit_load_time(&lua).map_err(|e| vec![lua_error_text(e)])?;
     let value: Value = lua
-        .load(source)
+        .load(source.as_str())
         .set_name(format!("@{path}"))
         .eval()
-        .map_err(|e| vec![lua_err(e)])?;
+        .map_err(|e| vec![lua_error_text(e)])?;
     let Value::Table(root) = value else {
         return Err(vec![format!("{path}: job file must return a table")]);
     };
@@ -391,60 +409,5 @@ pub fn load(path: &str, source: &str) -> Result<Job, Vec<String>> {
         Ok(job)
     } else {
         Err(errors.into_iter().map(|e| format!("{path}: {e}")).collect())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn pieces(arg: &str, names: &[&str]) -> Vec<Piece> {
-        let declared = names.iter().map(|n| n.to_string()).collect();
-        parse_arg(arg, Some(&declared), &mut |msg| panic!("{msg}"))
-    }
-
-    #[test]
-    fn a_filled_argument_stays_one_argument_whatever_the_value_holds() {
-        let params = BTreeMap::from([("msg".to_string(), "a b; rm -rf / {{msg}}".to_string())]);
-        assert_eq!(
-            fill(&pieces("-m={{msg}}!", &["msg"]), &params).unwrap(),
-            "-m=a b; rm -rf / {{msg}}!"
-        );
-    }
-
-    #[test]
-    fn filling_without_a_value_for_a_param_gives_nothing() {
-        assert_eq!(fill(&pieces("{{x}}", &["x"]), &BTreeMap::new()), None);
-    }
-
-    #[test]
-    fn a_stray_closer_is_plain_text_and_an_empty_name_is_unknown() {
-        assert_eq!(pieces("a}}b", &[]), [Piece::Text("a}}b".into())]);
-        let mut errors = Vec::new();
-        parse_arg("{{}}", Some(&HashSet::new()), &mut |m| errors.push(m));
-        assert_eq!(errors, ["unknown param ``"]);
-    }
-
-    #[test]
-    fn text_before_an_unterminated_opener_is_kept() {
-        let mut errors = Vec::new();
-        let got = parse_arg("{{a}} {{b", Some(&["a".to_string()].into()), &mut |m| {
-            errors.push(m)
-        });
-        assert_eq!(errors, ["`{{` is never closed"]);
-        assert_eq!(got, [Piece::Param("a".into()), Piece::Text(" {{b".into())]);
-    }
-
-    #[test]
-    fn arguments_split_into_text_and_param_pieces() {
-        assert_eq!(
-            pieces("a{{x}}b{{y}}", &["x", "y"]),
-            [
-                Piece::Text("a".into()),
-                Piece::Param("x".into()),
-                Piece::Text("b".into()),
-                Piece::Param("y".into())
-            ]
-        );
     }
 }

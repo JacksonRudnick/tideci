@@ -48,7 +48,7 @@ Goal: a job file runs correctly from the command line. Everything later builds o
 ### M3 — Solid process handling (M)
 - [ ] Pipes for stdout and stderr, read on two threads at the same time
 - [ ] Line handling: number and timestamp each line, one shared `mask` function for every outward path
-- [ ] Scrubbed child environment (`PATH`, `LANG`, per-job `HOME`, job env, `GIT_SSH_COMMAND`)
+- [x] Scrubbed child environment (`PATH`, `LANG`, and a fresh temporary `HOME` per run; the job's own folder from M4; job env vars come with M4 and M8)
 - [ ] Per-run log size cap that keeps draining the pipes
 - [ ] Each child in its own process group
 - [ ] Deadline and cancel flag, checked in the `cmd` wait loop
@@ -83,6 +83,7 @@ Goal: tideci runs as a service, stores jobs and runs, and fetches job files from
 **Done when:** jobs and folders can be created, listed, and nested, and survive restarts.
 
 ### M5 — Git (M)
+- [ ] `GIT_SSH_COMMAND` in the child environment, pointing at the key and `known_hosts`
 - [ ] Generate the ed25519 key on first start. Command to print the public key
 - [ ] `known_hosts` with GitHub's published keys built in, strict checking
 - [ ] Partial clone with sparse checkout into `.gitcache/` (§5.2)
