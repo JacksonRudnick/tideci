@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO runs (job_id, number, status, trigger_type, error, queued_at)\n         VALUES (?, ?, ?, 'schedule', ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": []
+  },
+  "hash": "c4ea0a4ee70dd2145e382b718f2698eae08fcaf2973246c316325c868eef6713"
+}

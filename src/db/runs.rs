@@ -76,12 +76,12 @@ pub async fn queued(pool: &SqlitePool) -> Result<Vec<(i64, i64)>> {
     Ok(rows.into_iter().map(|row| (row.id, row.job_id)).collect())
 }
 
-/// The jobs that have a run in progress.
-pub async fn busy_jobs(pool: &SqlitePool) -> Result<Vec<i64>> {
-    let ids = sqlx::query_scalar!("SELECT DISTINCT job_id FROM runs WHERE status = 'running'")
+/// The runs in progress, as (run ID, job ID).
+pub async fn running(pool: &SqlitePool) -> Result<Vec<(i64, i64)>> {
+    let rows = sqlx::query!("SELECT id, job_id FROM runs WHERE status = 'running'")
         .fetch_all(pool)
         .await?;
-    Ok(ids)
+    Ok(rows.into_iter().map(|row| (row.id, row.job_id)).collect())
 }
 
 /// Marks a queued run as running, so only one dispatcher pass starts it. Returns the job, the run
@@ -242,4 +242,41 @@ pub async fn params(pool: &SqlitePool, run_id: i64) -> Result<Vec<ParamRow>> {
     .fetch_all(pool)
     .await?;
     Ok(rows)
+}
+
+/// Queues a scheduled trigger, unless the job already has `cap` scheduled runs queued. Then the
+/// trigger is recorded as a skipped run, so the skip shows up. Returns the number and whether it
+/// was queued.
+pub async fn enqueue_scheduled(pool: &SqlitePool, job_id: i64, cap: i64) -> Result<(i64, bool)> {
+    let mut tx = pool.begin().await?;
+    let queued = sqlx::query_scalar!(
+        "SELECT COUNT(*) AS \"queued!\" FROM runs
+         WHERE job_id = ? AND trigger_type = 'schedule' AND status = 'queued'",
+        job_id
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let full = queued >= cap;
+    let number = sqlx::query_scalar!(
+        "UPDATE jobs SET next_run_number = next_run_number + 1 WHERE id = ?
+         RETURNING next_run_number - 1 AS \"number!\"",
+        job_id
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let status = if full { "skipped" } else { "queued" };
+    let error = full.then(|| format!("the queue is full: {cap} scheduled runs are already queued"));
+    sqlx::query!(
+        "INSERT INTO runs (job_id, number, status, trigger_type, error, queued_at)
+         VALUES (?, ?, ?, 'schedule', ?, ?)",
+        job_id,
+        number,
+        status,
+        error,
+        now()
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok((number, !full))
 }

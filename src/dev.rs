@@ -10,6 +10,7 @@ use tokio::runtime::Runtime;
 use crate::config;
 use crate::db::jobs::{self, FolderRow, JobRow, NewJob};
 use crate::db::runs::{self, RunRow};
+use crate::db::settings;
 use crate::db::{self};
 use crate::log::utc_timestamp;
 
@@ -53,9 +54,14 @@ pub enum DevCommand {
     },
     /// List folders and jobs as a tree
     ListJobs,
+    /// Set a database setting, such as max_concurrent
+    Set { key: String, value: String },
     /// Queue a manual run of a job, by its UI path
     Run {
         path: String,
+        /// Queue it as a scheduled trigger, which the queue cap applies to
+        #[arg(long)]
+        scheduled: bool,
         /// Run this commit once, instead of the job's pinned or newest version
         #[arg(long, value_name = "COMMIT")]
         version: Option<String>,
@@ -139,21 +145,46 @@ pub fn run(command: DevCommand) -> Result<(), Box<dyn Error>> {
                 let jobs = jobs::jobs(&pool).await?;
                 print!("{}", tree(&folders, &jobs));
             }
+            DevCommand::Set { key, value } => match key.as_str() {
+                "max_concurrent" => {
+                    let limit: i64 = value
+                        .parse()
+                        .ok()
+                        .filter(|limit| *limit >= 1)
+                        .ok_or("max_concurrent must be a whole number of at least 1")?;
+                    settings::set(&pool, &key, &limit.to_string()).await?;
+                    println!("set {key} to {limit}");
+                }
+                _ => return Err(format!("unknown setting `{key}`").into()),
+            },
             DevCommand::Run {
                 path,
+                scheduled,
                 version,
                 params,
             } => {
-                let job_id = job_id_at(&pool, &path).await?;
-                let request = runs::Request {
-                    version,
-                    params: pairs(&params)?.into_iter().collect(),
-                };
-                let (run_id, number) = runs::enqueue(&pool, job_id, &request).await?;
-                println!("queued run #{number} of {path} (run {run_id})");
+                let job = job_at(&pool, &path).await?;
+                if scheduled {
+                    let cap = match job.queue_cap {
+                        Some(cap) => cap,
+                        None => config::queue_cap(&data_dir)?,
+                    };
+                    let (number, queued) = runs::enqueue_scheduled(&pool, job.id, cap).await?;
+                    match queued {
+                        true => println!("queued scheduled run #{number} of {path}"),
+                        false => println!("skipped scheduled run #{number} of {path}: queue full"),
+                    }
+                } else {
+                    let request = runs::Request {
+                        version,
+                        params: pairs(&params)?.into_iter().collect(),
+                    };
+                    let (run_id, number) = runs::enqueue(&pool, job.id, &request).await?;
+                    println!("queued run #{number} of {path} (run {run_id})");
+                }
             }
             DevCommand::ListVersions { path } => {
-                let job_id = job_id_at(&pool, &path).await?;
+                let job_id = job_at(&pool, &path).await?.id;
                 for version in jobs::versions(&pool, job_id).await? {
                     println!(
                         "v{} {} {} fetched {}",
@@ -168,13 +199,13 @@ pub fn run(command: DevCommand) -> Result<(), Box<dyn Error>> {
                 }
             }
             DevCommand::ListRuns { path } => {
-                let job_id = job_id_at(&pool, &path).await?;
+                let job_id = job_at(&pool, &path).await?.id;
                 for run in runs::list(&pool, job_id).await? {
                     println!("{}", describe(&run));
                 }
             }
             DevCommand::ShowRun { path, number } => {
-                let job_id = job_id_at(&pool, &path).await?;
+                let job_id = job_at(&pool, &path).await?.id;
                 let run = runs::list(&pool, job_id)
                     .await?
                     .into_iter()
@@ -242,12 +273,12 @@ fn write_level(
     }
 }
 
-async fn job_id_at(pool: &sqlx::SqlitePool, path: &str) -> db::Result<i64> {
+async fn job_at(pool: &sqlx::SqlitePool, path: &str) -> db::Result<JobRow> {
     let paths = jobs::ui_paths(pool).await?;
     paths
         .into_iter()
         .find(|(job_path, _)| job_path == path)
-        .map(|(_, job)| job.id)
+        .map(|(_, job)| job)
         .ok_or_else(|| format!("no job at `{path}`").into())
 }
 

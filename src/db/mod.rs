@@ -3,11 +3,15 @@
 
 pub mod jobs;
 pub mod runs;
+pub mod settings;
 
 use std::error::Error;
 use std::path::Path;
 
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
+
+/// Runs that may run at once, unless the `max_concurrent` setting says otherwise.
+pub const DEFAULT_MAX_CONCURRENT: i64 = 2;
 
 /// Errors that can be shown to a person as they are.
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;

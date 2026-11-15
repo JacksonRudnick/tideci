@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COUNT(*) AS \"queued!\" FROM runs\n         WHERE job_id = ? AND trigger_type = 'schedule' AND status = 'queued'",
+  "describe": {
+    "columns": [
+      {
+        "name": "queued!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "5dcce0fc240f254b377e281edd1adf8a233c5d9c88b1db4279afeefe007048d7"
+}

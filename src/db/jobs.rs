@@ -30,6 +30,7 @@ pub struct JobRow {
     pub file_path: String,
     pub timeout_secs: i64,
     pub pinned_commit: Option<String>,
+    pub queue_cap: Option<i64>,
 }
 
 /// Creates the job at `path` (like `sites/blog/game`), making any folders on the way that do not
@@ -130,7 +131,7 @@ pub async fn folders(pool: &SqlitePool) -> Result<Vec<FolderRow>> {
 pub async fn jobs(pool: &SqlitePool) -> Result<Vec<JobRow>> {
     let rows = sqlx::query_as!(
         JobRow,
-        "SELECT id, folder_id, name, repo_url, branch, file_path, timeout_secs, pinned_commit
+        "SELECT id, folder_id, name, repo_url, branch, file_path, timeout_secs, pinned_commit, queue_cap
          FROM jobs ORDER BY id"
     )
     .fetch_all(pool)

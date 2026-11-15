@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id, folder_id, name, repo_url, branch, file_path, timeout_secs, pinned_commit\n         FROM jobs ORDER BY id",
+  "query": "SELECT id, folder_id, name, repo_url, branch, file_path, timeout_secs, pinned_commit, queue_cap\n         FROM jobs ORDER BY id",
   "describe": {
     "columns": [
       {
@@ -90,6 +90,17 @@
             "name": "pinned_commit"
           }
         }
+      },
+      {
+        "name": "queue_cap",
+        "ordinal": 8,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "queue_cap"
+          }
+        }
       }
     ],
     "parameters": {
@@ -103,8 +114,9 @@
       false,
       false,
       false,
+      true,
       true
     ]
   },
-  "hash": "914033d05b38b34f5f260ca3eccf4198bf71ce5734b0a72173c371d199542dde"
+  "hash": "29be38c4b6fcf25effcda5064a45c34afec40f79baab52277647d479a93f25fe"
 }
