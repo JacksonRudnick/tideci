@@ -68,16 +68,35 @@ pub async fn enqueue(pool: &SqlitePool, job_id: i64, request: &Request) -> Resul
     Ok((id, number))
 }
 
-/// Queued runs as (run ID, job ID), oldest first.
-pub async fn queued(pool: &SqlitePool) -> Result<Vec<(i64, i64)>> {
+/// A run waiting in the queue.
+pub struct Queued {
+    pub run_id: i64,
+    pub job_id: i64,
+}
+
+/// A run in progress.
+pub struct Running {
+    pub run_id: i64,
+    pub job_id: i64,
+    pub cancel_requested: bool,
+}
+
+/// Queued runs, oldest first.
+pub async fn queued(pool: &SqlitePool) -> Result<Vec<Queued>> {
     let rows = sqlx::query!("SELECT id, job_id FROM runs WHERE status = 'queued' ORDER BY id")
         .fetch_all(pool)
         .await?;
-    Ok(rows.into_iter().map(|row| (row.id, row.job_id)).collect())
+    Ok(rows
+        .into_iter()
+        .map(|row| Queued {
+            run_id: row.id,
+            job_id: row.job_id,
+        })
+        .collect())
 }
 
-/// The runs in progress, as (run ID, job ID, whether a cancel was asked for).
-pub async fn running(pool: &SqlitePool) -> Result<Vec<(i64, i64, bool)>> {
+/// The runs in progress.
+pub async fn running(pool: &SqlitePool) -> Result<Vec<Running>> {
     let rows = sqlx::query!(
         "SELECT id, job_id, cancel_requested AS \"cancel_requested: bool\" FROM runs
          WHERE status = 'running'"
@@ -86,7 +105,11 @@ pub async fn running(pool: &SqlitePool) -> Result<Vec<(i64, i64, bool)>> {
     .await?;
     Ok(rows
         .into_iter()
-        .map(|row| (row.id, row.job_id, row.cancel_requested))
+        .map(|row| Running {
+            run_id: row.id,
+            job_id: row.job_id,
+            cancel_requested: row.cancel_requested,
+        })
         .collect())
 }
 

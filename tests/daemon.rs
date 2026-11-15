@@ -12,11 +12,22 @@ struct Daemon(Child);
 
 impl Daemon {
     fn start(data: &Path) -> Self {
-        let child = Command::new(env!("CARGO_BIN_EXE_tide"))
-            .arg("serve")
-            .env("TIDE_DATA_DIR", data)
-            .spawn()
-            .expect("failed to start tide serve");
+        Self::start_with(data, |command| command)
+    }
+
+    /// Like `start`, but with `HOME` set, to show what the daemon's environment can change.
+    fn start_with_home(data: &Path, home: &Path) -> Self {
+        Self::start_with(data, |command| command.env("HOME", home))
+    }
+
+    fn start_with(data: &Path, configure: impl FnOnce(&mut Command) -> &mut Command) -> Self {
+        let child = configure(
+            Command::new(env!("CARGO_BIN_EXE_tide"))
+                .arg("serve")
+                .env("TIDE_DATA_DIR", data),
+        )
+        .spawn()
+        .expect("failed to start tide serve");
         let daemon = Daemon(child);
         let deadline = Instant::now() + Duration::from_secs(20);
         while !data.join("tideci.db").exists() && Instant::now() < deadline {
@@ -339,7 +350,7 @@ fn the_job_clone_does_not_download_unrelated_blobs() {
         "partial_clone",
         "return { steps = { { name = \"a\", run = { \"true\" } } } }\n",
     );
-    push(&root, "big.bin", &vec![7u8; 2 * 1024 * 1024]);
+    push(&root, "big.bin", &noise(2 * 1024 * 1024));
     let data = root.join("data");
     assert!(
         dev(&data, &["create-job", "game", "--repo", &url])
@@ -350,25 +361,44 @@ fn the_job_clone_does_not_download_unrelated_blobs() {
 
     let number = queue(&data, "game");
     assert!(wait_for_run(&data, "game", number).contains(" passed "));
-    let size = dir_size(&data.join("jobs/1/.gitcache"));
-    assert!(size < 512 * 1024, "the clone holds {size} bytes");
+    let cache = data.join("jobs/1/.gitcache");
+    let work = root.join("work");
+    // The job file's blob is fetched, so the check below can tell a download from none.
+    assert!(has_object(
+        &cache,
+        &git(&work, &["hash-object", "tide.lua"])
+    ));
+    assert!(!has_object(
+        &cache,
+        &git(&work, &["hash-object", "big.bin"])
+    ));
     drop(daemon);
 }
 
-fn dir_size(path: &Path) -> u64 {
-    fs::read_dir(path).map_or(0, |entries| {
-        entries
-            .flatten()
-            .map(|entry| {
-                let path = entry.path();
-                if path.is_dir() {
-                    dir_size(&path)
-                } else {
-                    entry.metadata().map_or(0, |m| m.len())
-                }
-            })
-            .sum()
-    })
+/// Whether the git repo at `dir` holds `object`. Lazy fetching is off, or the check would fetch it.
+fn has_object(dir: &Path, object: &str) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["cat-file", "-e", object.trim()])
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .output()
+        .unwrap()
+        .status
+        .success()
+}
+
+/// Pseudo-random bytes, which compress poorly, so the object store shows what was downloaded.
+fn noise(len: usize) -> Vec<u8> {
+    let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
 }
 
 #[test]
@@ -971,4 +1001,148 @@ fn no_queued_run_starts_after_sigterm() {
             .any(|l| l.starts_with(&format!("#{two} ")) && l.contains(" queued "))
     );
     assert!(!data.join(format!("jobs/1/runs/{two}.log")).exists());
+}
+
+/// Queues a one-off run of `commit`, returning its number.
+fn queue_version(data: &Path, path: &str, commit: &str) -> i64 {
+    let out = text(&dev(data, &["run", path, "--version", commit]));
+    let start = out.find("run #").expect("queue message") + "run #".len();
+    out[start..]
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn a_one_off_version_does_not_change_the_fallback_copy() {
+    let (root, url) = setup(
+        "one_off_fallback",
+        "return { steps = { { name = \"a\", run = { \"true\" } } } }\n",
+    );
+    let old = head(&root);
+    let data = root.join("data");
+    assert!(
+        dev(&data, &["create-job", "game", "--repo", &url])
+            .status
+            .success()
+    );
+    let daemon = Daemon::start(&data);
+    let newest = push(
+        &root,
+        "tide.lua",
+        b"return { steps = { { name = \"b\", run = function(ctx) log(ctx.git.commit) end } } }\n",
+    );
+    let first = queue(&data, "game");
+    wait_for_run(&data, "game", first);
+    let one_off = queue_version(&data, "game", &old);
+    wait_for_run(&data, "game", one_off);
+
+    repo_away(&root);
+    let fallback = queue(&data, "game");
+    let line = wait_for_run(&data, "game", fallback);
+    assert!(line.contains(" passed "), "{line}");
+    assert!(log_of(&data, 1, fallback).contains(&format!("saved copy at {newest}")));
+    drop(daemon);
+}
+
+#[test]
+fn a_pinned_commit_with_unchanged_content_falls_back_to_its_own_commit() {
+    let (root, url) = setup(
+        "same_content",
+        "return { steps = { { name = \"a\", run = { \"true\" } } } }\n",
+    );
+    let data = root.join("data");
+    assert!(
+        dev(&data, &["create-job", "game", "--repo", &url])
+            .status
+            .success()
+    );
+    let daemon = Daemon::start(&data);
+    let first = queue(&data, "game");
+    wait_for_run(&data, "game", first);
+    push(&root, "README", b"unrelated\n");
+    let second = head(&root);
+    let pinned = queue_version(&data, "game", &second);
+    wait_for_run(&data, "game", pinned);
+
+    repo_away(&root);
+    let again = queue_version(&data, "game", &second);
+    let line = wait_for_run(&data, "game", again);
+    assert!(line.contains(" passed "), "{line}");
+    assert!(line.contains("warning: fetch failed"), "{line}");
+    drop(daemon);
+}
+
+#[test]
+fn the_users_gitconfig_does_not_change_the_fetch() {
+    let (root, _) = setup(
+        "gitconfig",
+        "return { steps = { { name = \"a\", run = { \"true\" } } } }\n",
+    );
+    // This config would send the job's URL to the real repo, if git read it.
+    let home = root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(
+        home.join(".gitconfig"),
+        format!(
+            "[url \"file://{}/\"]\n\tinsteadOf = file:///nonexistent/\n",
+            root.display()
+        ),
+    )
+    .unwrap();
+    let data = root.join("data");
+    assert!(
+        dev(
+            &data,
+            &[
+                "create-job",
+                "game",
+                "--repo",
+                "file:///nonexistent/repo.git"
+            ]
+        )
+        .status
+        .success()
+    );
+    let daemon = Daemon::start_with_home(&data, &home);
+    let number = queue(&data, "game");
+    let line = wait_for_run(&data, "game", number);
+    assert!(line.contains(" failed "), "{line}");
+    assert!(line.contains("does not"), "{line}");
+    drop(daemon);
+}
+
+#[test]
+fn a_secret_in_a_fetch_error_is_masked_on_the_run_and_in_the_log() {
+    let (root, _) = setup(
+        "secret_error",
+        "return { steps = { { name = \"a\", run = { \"true\" } } } }\n",
+    );
+    let data = root.join("data");
+    let url = "file:///nonexistent/hunter2-token/repo.git";
+    assert!(
+        dev(
+            &data,
+            &[
+                "create-job",
+                "game",
+                "--repo",
+                url,
+                "--secret-env",
+                "TOKEN=hunter2-token",
+            ]
+        )
+        .status
+        .success()
+    );
+    let daemon = Daemon::start(&data);
+    let number = queue(&data, "game");
+    let line = wait_for_run(&data, "game", number);
+    assert!(line.contains(" failed "), "{line}");
+    assert!(!line.contains("hunter2-token"), "{line}");
+    assert!(line.contains("***"), "{line}");
+    assert!(!log_of(&data, 1, number).contains("hunter2-token"));
+    drop(daemon);
 }

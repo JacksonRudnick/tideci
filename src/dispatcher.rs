@@ -4,16 +4,18 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Waker};
 use std::time::{Duration, Instant};
 
 use sqlx::SqlitePool;
 use tokio::runtime::Handle;
 
-use crate::db::runs;
+use crate::db::runs::{self, Queued, Running};
 use crate::db::settings;
 use crate::db::{self, DEFAULT_MAX_CONCURRENT};
-use crate::lifecycle::{self, Claimed};
+use crate::lifecycle::{self, Claimed, Context};
 use crate::stop::Cancel;
 
 /// How often the queue is checked.
@@ -26,12 +28,16 @@ pub async fn run(pool: SqlitePool, data_dir: PathBuf, shutdown: impl Future<Outp
     {
         eprintln!("cannot mark interrupted runs: {e}");
     }
-    let handle = Handle::current();
+    let context = Context {
+        pool: pool.clone(),
+        handle: Handle::current(),
+        data_dir,
+    };
     let mut tick = tokio::time::interval(POLL_EVERY);
     tokio::pin!(shutdown);
     // The cancel signal of each run this dispatcher started, while it may still be running.
     let mut cancels: HashMap<i64, Arc<Cancel>> = HashMap::new();
-    loop {
+    'dispatch: loop {
         tokio::select! {
             _ = &mut shutdown => break,
             _ = tick.tick() => {}
@@ -46,12 +52,12 @@ pub async fn run(pool: SqlitePool, data_dir: PathBuf, shutdown: impl Future<Outp
                 continue;
             }
         };
-        for (run_id, _, _) in running.iter().filter(|(_, _, cancel)| *cancel) {
-            if let Some(cancel) = cancels.get(run_id).filter(|c| !c.requested()) {
+        for run in running.iter().filter(|run| run.cancel_requested) {
+            if let Some(cancel) = cancels.get(&run.run_id).filter(|c| !c.requested()) {
                 cancel.request();
             }
         }
-        cancels.retain(|run_id, _| running.iter().any(|(id, _, _)| id == run_id));
+        cancels.retain(|run_id, _| running.iter().any(|run| run.run_id == *run_id));
 
         let (mut slots, mut busy, queued) = match plan(&pool).await {
             Ok(plan) => plan,
@@ -60,20 +66,24 @@ pub async fn run(pool: SqlitePool, data_dir: PathBuf, shutdown: impl Future<Outp
                 continue;
             }
         };
-        for (run_id, job_id) in queued {
+        for queued in queued {
             // At most the limit may run at once, and one run per job: its runs share the workspace.
             if slots == 0 {
                 break;
             }
-            if busy.contains(&job_id) {
+            if busy.contains(&queued.job_id) {
                 continue;
             }
-            let claimed = match runs::claim(&pool, run_id).await {
+            // A stop that came during this pass must not start another run.
+            if shutting_down(shutdown.as_mut()) {
+                break 'dispatch;
+            }
+            let claimed = match runs::claim(&pool, queued.run_id).await {
                 Ok(Some((job_id, number, request))) => {
                     busy.push(job_id);
                     slots -= 1;
                     Claimed {
-                        run_id,
+                        run_id: queued.run_id,
                         job_id,
                         number,
                         request,
@@ -81,15 +91,15 @@ pub async fn run(pool: SqlitePool, data_dir: PathBuf, shutdown: impl Future<Outp
                 }
                 Ok(None) => continue,
                 Err(e) => {
-                    eprintln!("cannot start run {run_id}: {e}");
+                    eprintln!("cannot start run {}: {e}", queued.run_id);
                     continue;
                 }
             };
-            let (pool, handle, data_dir) = (pool.clone(), handle.clone(), data_dir.clone());
+            let context = context.clone();
             let cancel = Arc::new(Cancel::default());
-            cancels.insert(run_id, Arc::clone(&cancel));
+            cancels.insert(queued.run_id, Arc::clone(&cancel));
             tokio::task::spawn_blocking(move || {
-                lifecycle::execute(&pool, &handle, &data_dir, &claimed, cancel);
+                lifecycle::execute(&context, &claimed, cancel);
             });
         }
     }
@@ -97,15 +107,23 @@ pub async fn run(pool: SqlitePool, data_dir: PathBuf, shutdown: impl Future<Outp
     stop_running(&pool, &cancels).await;
 }
 
+/// Whether shutdown has been requested, checked without waiting. Its waker is a no-op, so the
+/// shutdown future is only polled here, never woken by this check; the loop's own poll wakes it.
+fn shutting_down(shutdown: Pin<&mut impl Future<Output = ()>>) -> bool {
+    shutdown
+        .poll(&mut TaskContext::from_waker(Waker::noop()))
+        .is_ready()
+}
+
 /// How many runs may start now, which jobs already have a run going, and the queued runs oldest
 /// first. The limit is read on every pass, so a change applies without a restart.
-async fn plan(pool: &SqlitePool) -> db::Result<(usize, Vec<i64>, Vec<(i64, i64)>)> {
+async fn plan(pool: &SqlitePool) -> db::Result<(usize, Vec<i64>, Vec<Queued>)> {
     let limit = settings::get_i64(pool, "max_concurrent", DEFAULT_MAX_CONCURRENT).await?;
-    let running = runs::running(pool).await?;
+    let running: Vec<Running> = runs::running(pool).await?;
     let slots = usize::try_from(limit)
         .unwrap_or(0)
         .saturating_sub(running.len());
-    let busy = running.iter().map(|(_, job_id, _)| *job_id).collect();
+    let busy = running.iter().map(|run| run.job_id).collect();
     Ok((slots, busy, runs::queued(pool).await?))
 }
 

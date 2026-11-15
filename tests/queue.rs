@@ -280,3 +280,78 @@ fn the_per_job_cap_beats_the_global_one_and_the_env_var_beats_the_file() {
         text(&out)
     );
 }
+
+#[test]
+fn queued_runs_of_other_jobs_stay_queued_after_sigterm() {
+    let root = fresh("sigterm_other_jobs");
+    let repo = sleepy_repo(&root, 233);
+    let data = root.join("data");
+    for job in ["game", "other", "third"] {
+        assert!(
+            dev(&data, &["create-job", job, "--repo", &repo])
+                .status
+                .success()
+        );
+    }
+    assert!(dev(&data, &["set", "max_concurrent", "1"]).status.success());
+    let mut daemon = Daemon::start(&data);
+    assert!(dev(&data, &["run", "game"]).status.success());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while status_of(&data, "game", 1) != "running" {
+        assert!(Instant::now() < deadline, "game never started");
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(dev(&data, &["run", "other"]).status.success());
+    assert!(dev(&data, &["run", "third"]).status.success());
+
+    // SAFETY: the pid belongs to the child this test owns.
+    unsafe {
+        libc::kill(daemon.0.id() as i32, libc::SIGTERM);
+    }
+    daemon.0.wait().unwrap();
+    assert_eq!(status_of(&data, "other", 1), "queued");
+    assert_eq!(status_of(&data, "third", 1), "queued");
+}
+
+#[test]
+fn runs_of_one_job_never_overlap_and_run_in_number_order() {
+    let root = fresh("one_job_order");
+    let repo = sleepy_repo(&root, 1);
+    let data = root.join("data");
+    assert!(
+        dev(&data, &["create-job", "game", "--repo", &repo])
+            .status
+            .success()
+    );
+    assert!(dev(&data, &["set", "max_concurrent", "3"]).status.success());
+    for _ in 0..3 {
+        assert!(dev(&data, &["run", "game"]).status.success());
+    }
+    let _daemon = Daemon::start(&data);
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while (1..=3).any(|number| status_of(&data, "game", number) != "passed") {
+        assert!(Instant::now() < deadline, "runs did not all pass");
+        thread::sleep(Duration::from_millis(200));
+    }
+    // Each run's `started` and `finished` times, oldest run first. ISO times sort as text.
+    let listing = text(&dev(&data, &["list-runs", "game"]));
+    let spans: Vec<(String, String)> = listing
+        .lines()
+        .map(|line| {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let after = |key: &str| {
+                let at = words.iter().position(|word| *word == key).unwrap();
+                words[at + 1].to_string()
+            };
+            (after("started"), after("finished"))
+        })
+        .collect();
+    assert_eq!(spans.len(), 3, "{listing}");
+    for pair in spans.windows(2) {
+        assert!(
+            pair[0].1 <= pair[1].0,
+            "runs overlap or run out of order: {spans:?}"
+        );
+    }
+}

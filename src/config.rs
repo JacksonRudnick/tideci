@@ -25,9 +25,12 @@ struct FileConfig {
     queue_cap: Option<i64>,
 }
 
-/// The most scheduled runs that may queue per job: `TIDE_QUEUE_CAP`, else `queue_cap` in
-/// `tideci.toml`, else 10.
-pub fn queue_cap(data_dir: &Path) -> Result<i64, String> {
+/// The most scheduled runs that may queue per job: the job's own cap, else `TIDE_QUEUE_CAP`, else
+/// `queue_cap` in `tideci.toml`, else 10.
+pub fn queue_cap(data_dir: &Path, job_cap: Option<i64>) -> Result<i64, String> {
+    if let Some(cap) = job_cap {
+        return Ok(cap);
+    }
     if let Some(value) = std::env::var_os("TIDE_QUEUE_CAP") {
         let value = value.to_string_lossy();
         return value

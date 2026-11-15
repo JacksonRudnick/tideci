@@ -2,9 +2,9 @@
 //! this module does everything before and after them, on the run's own blocking thread.
 
 use std::fs::{self, File};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sqlx::SqlitePool;
 use tokio::runtime::Handle;
@@ -29,20 +29,22 @@ pub struct Claimed {
     pub request: runs::Request,
 }
 
+/// What a run needs from the daemon: the database, the runtime to block on, and the data folder.
+#[derive(Clone)]
+pub struct Context {
+    pub pool: SqlitePool,
+    pub handle: Handle,
+    pub data_dir: PathBuf,
+}
+
 /// Runs a claimed run to its final status and records it. Anything that stops the run before its
 /// steps is written to the log and to the run row.
-pub fn execute(
-    pool: &SqlitePool,
-    handle: &Handle,
-    data_dir: &Path,
-    run: &Claimed,
-    cancel: Arc<Cancel>,
-) {
-    let job_dir = data_dir.join("jobs").join(run.job_id.to_string());
+pub fn execute(ctx: &Context, run: &Claimed, cancel: Arc<Cancel>) {
+    let job_dir = ctx.data_dir.join("jobs").join(run.job_id.to_string());
     let (outcome, error) = match open_log(&job_dir, run.number) {
         Ok(file) => {
             let mut log = RunLog::new(Box::new(file), &[]);
-            let (outcome, error) = run_job(pool, handle, data_dir, &job_dir, run, cancel, &mut log);
+            let (outcome, error) = run_job(ctx, &job_dir, run, cancel, &mut log);
             log.status(&outcome);
             (outcome, error)
         }
@@ -51,8 +53,8 @@ pub fn execute(
             Some(format!("cannot create the run log: {e}")),
         ),
     };
-    let finished = handle.block_on(runs::finish(
-        pool,
+    let finished = ctx.handle.block_on(runs::finish(
+        &ctx.pool,
         run.run_id,
         &outcome.to_string(),
         error.as_deref(),
@@ -69,14 +71,17 @@ fn open_log(job_dir: &Path, number: i64) -> std::io::Result<File> {
 }
 
 fn run_job(
-    pool: &SqlitePool,
-    handle: &Handle,
-    data_dir: &Path,
+    ctx: &Context,
     job_dir: &Path,
     run: &Claimed,
     cancel: Arc<Cancel>,
     log: &mut RunLog,
 ) -> (Outcome, Option<String>) {
+    let Context {
+        pool,
+        handle,
+        data_dir,
+    } = ctx;
     let ssh = ssh::git_ssh_command(data_dir);
     let (path, job) = match handle.block_on(jobs::ui_paths(pool)) {
         Ok(paths) => match paths.into_iter().find(|(_, job)| job.id == run.job_id) {
@@ -86,19 +91,42 @@ fn run_job(
         Err(e) => return (Outcome::Failed, Some(e.to_string())),
     };
 
+    // Secret values are masked from the first line on, so a fetch error that echoes one is hidden.
+    let overrides = match handle.block_on(jobs::overrides(pool, job.id)) {
+        Ok(overrides) => overrides,
+        Err(e) => return abort(log, Outcome::Failed, e.to_string()),
+    };
+    let job_env = match handle.block_on(jobs::env(pool, job.id)) {
+        Ok(env) => env,
+        Err(e) => return abort(log, Outcome::Failed, e.to_string()),
+    };
+    for secret in overrides
+        .iter()
+        .filter(|o| o.is_secret)
+        .map(|o| &o.value)
+        .chain(job_env.iter().filter(|e| e.is_secret).map(|e| &e.value))
+    {
+        log.hide(secret);
+    }
+
     // A one-off run's commit wins over the pin, and either wins over the branch tip.
     let wanted = run
         .request
         .version
         .clone()
         .or_else(|| job.pinned_commit.clone());
+    let source = git::Source {
+        repo: &job.repo_url,
+        branch: &job.branch,
+        file_path: &job.file_path,
+        commit: wanted.as_deref(),
+    };
     let (fetched, version) = match git::fetch(
         job_dir,
-        &job.repo_url,
-        &job.branch,
-        &job.file_path,
-        wanted.as_deref(),
+        source,
         &ssh,
+        Instant::now() + timeout(&job),
+        &cancel,
     ) {
         Ok(fetched) => match handle.block_on(jobs::record_version(
             pool,
@@ -106,23 +134,27 @@ fn run_job(
             &fetched.commit,
             &fetched.hash,
             &fetched.content,
+            // Only a fetch of the newest commit moves the fallback copy. A pinned or one-off
+            // run's commit is not the newest.
+            run.request.version.is_none() && job.pinned_commit.is_none(),
         )) {
             Ok(version) => (fetched, version),
-            Err(e) => return fail(log, Outcome::Failed, e.to_string()),
+            Err(e) => return abort(log, Outcome::Failed, e.to_string()),
         },
+        Err(_) if cancel.forced() => return daemon_stopped(),
         Err(e) => {
             // Fall back to the saved copy. The warning goes at the top of the log and on the run.
             let saved = match handle.block_on(jobs::saved_version(pool, job.id, wanted.as_deref()))
             {
                 Ok(saved) => saved,
-                Err(db) => return fail(log, Outcome::Failed, db.to_string()),
+                Err(db) => return abort(log, Outcome::Failed, db.to_string()),
             };
             let Some(saved) = saved else {
                 let target = wanted.map_or_else(
                     || "saved copy of the job file".to_string(),
                     |commit| format!("saved copy of commit {commit}"),
                 );
-                return fail(
+                return abort(
                     log,
                     Outcome::Failed,
                     format!("the fetch failed and there is no {target}: {e}"),
@@ -145,7 +177,7 @@ fn run_job(
     let _ = handle.block_on(runs::set_version(pool, run.run_id, version));
     // The cache the UI and the workspace browser read; the version above is the source of truth.
     if let Err(e) = fs::write(job_dir.join("job.lua"), &fetched.content) {
-        return fail(log, Outcome::Failed, format!("cannot write job.lua: {e}"));
+        return abort(log, Outcome::Failed, format!("cannot write job.lua: {e}"));
     }
 
     let file = JobFile {
@@ -157,7 +189,7 @@ fn run_job(
         Err(errors) => {
             let text = log.mask(&errors.join("\n"));
             let _ = handle.block_on(jobs::set_config_error(pool, job.id, Some(&text)));
-            return fail(log, Outcome::ConfigError, text);
+            return abort(log, Outcome::ConfigError, text);
         }
     };
     let _ = handle.block_on(jobs::set_config_error(pool, job.id, None));
@@ -167,15 +199,6 @@ fn run_job(
         .map(|(name, default)| (name.clone(), default.clone()))
         .collect();
     let _ = handle.block_on(jobs::save_params(pool, job.id, &defaults));
-
-    let overrides = match handle.block_on(jobs::overrides(pool, job.id)) {
-        Ok(overrides) => overrides,
-        Err(e) => return fail(log, Outcome::Failed, e.to_string()),
-    };
-    let job_env = match handle.block_on(jobs::env(pool, job.id)) {
-        Ok(env) => env,
-        Err(e) => return fail(log, Outcome::Failed, e.to_string()),
-    };
 
     // Param layers, lowest first (§4.2): file default, saved override, this run's value. An
     // override for a param the file no longer defines is orphaned and ignored.
@@ -187,19 +210,10 @@ fn run_job(
     layers.extend(run.request.params.clone());
     let params = match merge_params(&loaded, &layers) {
         Ok(params) => params,
-        Err(errors) => return fail(log, Outcome::Failed, errors.join("; ")),
+        Err(errors) => return abort(log, Outcome::Failed, errors.join("; ")),
     };
 
-    // Secret values are masked from now on. A param whose secret override is in effect is stored
-    // as `***`, and so is never shown.
-    for secret in overrides
-        .iter()
-        .filter(|o| o.is_secret)
-        .map(|o| &o.value)
-        .chain(job_env.iter().filter(|e| e.is_secret).map(|e| &e.value))
-    {
-        log.hide(secret);
-    }
+    // A param whose secret override is in effect is stored as `***`, and so is never shown.
     let saved: Vec<(String, String)> = params
         .iter()
         .map(|(name, value)| {
@@ -215,7 +229,7 @@ fn run_job(
 
     let workspace = job_dir.join("workspace");
     if let Err(e) = fs::create_dir_all(&workspace) {
-        return fail(
+        return abort(
             log,
             Outcome::Failed,
             format!("cannot create the workspace: {e}"),
@@ -241,16 +255,20 @@ fn run_job(
     };
     let outcome = supervisor::run(config, log);
     if outcome == Outcome::Cancelled && cancel.forced() {
-        return (
-            Outcome::Interrupted,
-            Some("the daemon stopped before this run finished".into()),
-        );
+        return daemon_stopped();
     }
     (outcome, None)
 }
 
+fn daemon_stopped() -> (Outcome, Option<String>) {
+    (
+        Outcome::Interrupted,
+        Some("the daemon stopped before this run finished".into()),
+    )
+}
+
 /// Logs the error and returns it with the outcome.
-fn fail(log: &mut RunLog, outcome: Outcome, error: String) -> (Outcome, Option<String>) {
+fn abort(log: &mut RunLog, outcome: Outcome, error: String) -> (Outcome, Option<String>) {
     let error = log.mask(&error);
     log.print_past_cap(&error);
     (outcome, Some(error))

@@ -88,7 +88,7 @@ Goal: tideci runs as a service, stores jobs and runs, and fetches job files from
 - [x] `known_hosts` with GitHub's published keys built in, strict checking
 - [x] Partial clone with sparse checkout into `.gitcache/` (§5.2)
 - [x] Fetch newest or pinned commit, compare commit and content hash, save new versions
-- [x] Fetch failure: fall back to the saved copy with a warning (pinned jobs use the pinned version's row in `job_file_versions`), fail if that row is missing
+- [x] Fetch failure: fall back to the saved copy with a warning (pinned jobs use their commit's saved copy, found in `job_commits`), fail if that row is missing
 - [x] Record the version on each run
 
 **Done when:** a job pointed at a real private repo fetches only its Lua file, editing and pushing the file creates a new version, and unplugging the network falls back correctly.

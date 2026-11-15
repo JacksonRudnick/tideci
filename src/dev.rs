@@ -71,7 +71,7 @@ pub enum DevCommand {
         #[arg(long = "param", value_name = "NAME=VALUE")]
         params: Vec<String>,
     },
-    /// List the saved versions of a job's file
+    /// List the saved versions of a job's file, the copies a failed fetch falls back on
     ListVersions { path: String },
     /// List a job's runs, oldest first
     ListRuns { path: String },
@@ -180,10 +180,7 @@ pub fn run(command: DevCommand) -> Result<(), Box<dyn Error>> {
             } => {
                 let job = job_at(&pool, &path).await?;
                 if scheduled {
-                    let cap = match job.queue_cap {
-                        Some(cap) => cap,
-                        None => config::queue_cap(&data_dir)?,
-                    };
+                    let cap = config::queue_cap(&data_dir, job.queue_cap)?;
                     let (number, queued) = runs::enqueue_scheduled(&pool, job.id, cap).await?;
                     match queued {
                         true => println!("queued scheduled run #{number} of {path}"),

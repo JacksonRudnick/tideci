@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id, commit_sha, content_hash, content FROM job_file_versions\n                 WHERE job_id = ? AND commit_sha = ? ORDER BY id DESC LIMIT 1",
+  "query": "SELECT v.id, c.commit_sha, v.content_hash, v.content\n                 FROM job_commits c JOIN job_file_versions v ON v.id = c.version_id\n                 WHERE c.job_id = ? AND c.commit_sha = ?",
   "describe": {
     "columns": [
       {
@@ -20,7 +20,7 @@
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "job_file_versions",
+            "table": "job_commits",
             "name": "commit_sha"
           }
         }
@@ -58,5 +58,5 @@
       false
     ]
   },
-  "hash": "f8098fdb9da97e782faff6c0dd253f4adb350e15ed2b1a2237f4b6a51a0d2b76"
+  "hash": "4335a19225623b96446ca3e681ce2add744361bd0dfd084039a7e51aefef0a17"
 }

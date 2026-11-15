@@ -229,8 +229,8 @@ At run time the file is loaded again in a fresh state on the run's thread (§7.1
   - pinned → that commit
   - Run Now can set a one-time job file version (commit)
 - **Change detection:** compare the commit hash and a SHA-256 of the file contents with the saved copy. If they're unchanged, use the saved `job.lua`.
-- **Fetch fails** (network, GitHub down): use the saved copy and write a warning at the top of the run log. Unpinned jobs use their current version; pinned jobs use the pinned version's row in `job_file_versions`. If that row doesn't exist, the run fails with a clear message.
-- Each fetched version is stored once in `job_file_versions` (only when the content changed). Every run points at the version it used, so the run page can show the file and a diff against the previous version.
+- **Fetch fails** (network, GitHub down): use the saved copy and write a warning at the top of the run log. Unpinned jobs use their current version; pinned jobs use the saved copy of their commit, found in `job_commits`. Only a fetch of the newest commit moves the current version: a pinned or one-off run's commit does not. If there is no saved copy, the run fails with a clear message.
+- Each fetched version is stored once in `job_file_versions` (only when the content changed), and each commit it was fetched at is recorded in `job_commits`. Every run points at the version it used, so the run page can show the file and a diff against the previous version.
 
 ---
 
@@ -476,6 +476,13 @@ Uses sqlx, WAL mode, and numbered migration files.
 | content | text | |
 | fetched_at | timestamp | |
 
+**job_commits**
+| column | type | notes |
+|---|---|---|
+| job_id | integer fk | with commit_sha, the primary key |
+| commit_sha | text | every commit the job was fetched at |
+| version_id | integer fk | the version that commit's file matched |
+
 **runs**
 | column | type | notes |
 |---|---|---|
@@ -538,7 +545,7 @@ src/
   dev.rs             `tide dev` commands
   db/
     mod.rs           pool, WAL, migrations, time helper
-    migrations/      0001_init.sql (§12 tables), 0002_cancel.sql
+    migrations/      0001_init.sql (§12 tables), 0002_cancel.sql, 0003_job_commits.sql
     jobs.rs          folders, jobs, env, overrides, params, job file versions
     runs.rs          queue, claims, run steps and params, cancel requests
     settings.rs      settings table (max_concurrent)

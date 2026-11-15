@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO job_commits (job_id, commit_sha, version_id) VALUES (?, ?, ?)\n         ON CONFLICT (job_id, commit_sha) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "a4393c650b8a75b25ea9c3eccce81af5bf3613e978d1e9c0eb0445ce9d611556"
+}

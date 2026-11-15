@@ -2,8 +2,8 @@
 //! line of a run leaves through here, so masking and the size cap apply everywhere.
 
 use std::io::Write;
-use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::db::now;
 use crate::mask::mask;
 use crate::protocol::Outcome;
 
@@ -66,13 +66,18 @@ impl RunLog {
     /// Writes the final status, unmasked: fixed text that never carries a secret.
     pub fn status(&mut self, outcome: &Outcome) {
         self.lines += 1;
-        let line = format!("{:04} {} status: {}", self.lines, now(), outcome);
+        let line = format!("{:04} {} status: {}", self.lines, stamp(), outcome);
         self.write(&line);
     }
 
     fn format(&mut self, text: &str) -> String {
         self.lines += 1;
-        format!("{:04} {} {}", self.lines, now(), mask(text, &self.secrets))
+        format!(
+            "{:04} {} {}",
+            self.lines,
+            stamp(),
+            mask(text, &self.secrets)
+        )
     }
 
     fn write(&mut self, line: &str) {
@@ -81,11 +86,9 @@ impl RunLog {
     }
 }
 
-pub fn now() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    utc_timestamp(secs)
+/// The current time, as a log timestamp.
+fn stamp() -> String {
+    utc_timestamp(now() as u64)
 }
 
 /// `secs` since the Unix epoch, as `YYYY-MM-DDTHH:MM:SSZ` (UTC). Civil-date algorithm from

@@ -160,14 +160,16 @@ pub async fn ui_paths(pool: &SqlitePool) -> Result<Vec<(String, JobRow)>> {
     Ok(paths)
 }
 
-/// Saves a job file version unless its content is already saved, and makes it the job's current
-/// version. Returns the version's ID.
+/// Saves a job file version unless its content is already saved, and records the commit it was
+/// fetched at. With `current`, the version also becomes the job's current version, which the
+/// fetch-failure fallback uses. Returns the version's ID.
 pub async fn record_version(
     pool: &SqlitePool,
     job_id: i64,
     commit: &str,
     content_hash: &str,
     content: &str,
+    current: bool,
 ) -> Result<i64> {
     let mut tx = pool.begin().await?;
     sqlx::query!(
@@ -189,12 +191,23 @@ pub async fn record_version(
     .fetch_one(&mut *tx)
     .await?;
     sqlx::query!(
-        "UPDATE jobs SET current_version_id = ? WHERE id = ?",
-        id,
-        job_id
+        "INSERT INTO job_commits (job_id, commit_sha, version_id) VALUES (?, ?, ?)
+         ON CONFLICT (job_id, commit_sha) DO NOTHING",
+        job_id,
+        commit,
+        id
     )
     .execute(&mut *tx)
     .await?;
+    if current {
+        sqlx::query!(
+            "UPDATE jobs SET current_version_id = ? WHERE id = ?",
+            id,
+            job_id
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await?;
     Ok(id)
 }
@@ -253,8 +266,9 @@ pub async fn saved_version(
         Some(commit) => {
             sqlx::query_as!(
                 SavedVersion,
-                "SELECT id, commit_sha, content_hash, content FROM job_file_versions
-                 WHERE job_id = ? AND commit_sha = ? ORDER BY id DESC LIMIT 1",
+                "SELECT v.id, c.commit_sha, v.content_hash, v.content
+                 FROM job_commits c JOIN job_file_versions v ON v.id = c.version_id
+                 WHERE c.job_id = ? AND c.commit_sha = ?",
                 job_id,
                 commit
             )
