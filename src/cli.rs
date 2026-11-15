@@ -4,7 +4,9 @@ use std::process::exit;
 use clap::{Parser, Subcommand};
 
 use crate::loader;
-use crate::runner::{self, Outcome};
+use crate::protocol::Outcome;
+use crate::runner;
+use crate::supervisor;
 
 /// Exit codes for `tide run`: 0 passed, 1 a step failed, 2 the job could not start.
 const FAILED: i32 = 1;
@@ -39,6 +41,9 @@ enum Command {
     },
     /// Start the server
     Serve,
+    /// Runs a job from stdin for `tide run`. Not for direct use.
+    #[command(hide = true)]
+    ExecJob,
 }
 
 pub fn run() {
@@ -52,7 +57,7 @@ pub fn run() {
             secret_params,
             timeout,
         } => {
-            runner::install_cancel_handler();
+            supervisor::install_cancel_handler();
             let path = file.display().to_string();
             let source = std::fs::read_to_string(&file)
                 .unwrap_or_else(|e| fail(CONFIG_ERROR, format!("{path}: {e}")));
@@ -76,13 +81,14 @@ pub fn run() {
             });
             let secret_values: Vec<String> = secrets.into_iter().map(|(_, value)| value).collect();
             let timeout = std::time::Duration::from_secs(u64::from(timeout));
-            match runner::run(&path, &source, &job, &values, &secret_values, timeout) {
+            match supervisor::run(&path, &source, &values, &secret_values, timeout) {
                 Outcome::Passed => {}
                 Outcome::Failed | Outcome::TimedOut | Outcome::Cancelled => exit(FAILED),
                 Outcome::ConfigError => exit(CONFIG_ERROR),
             }
         }
         Command::Serve => println!("Serve"),
+        Command::ExecJob => runner::exec_job(),
     }
 }
 

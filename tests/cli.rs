@@ -575,3 +575,60 @@ fn a_user_error_that_mentions_memory_keeps_its_own_message() {
     assert!(log.contains("not enough memory for the batch"), "{log}");
     assert!(!log.contains("Lua ran out of memory"), "{log}");
 }
+
+#[test]
+fn a_job_that_catches_its_stop_is_killed_and_times_out() {
+    let start = std::time::Instant::now();
+    let out = tide(&["run", "--timeout", "1", "tests/fixtures/pcall_escape.lua"]);
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    assert!(start.elapsed() < std::time::Duration::from_secs(20));
+    let log = stdout(&out);
+    assert!(log.contains("the run did not stop in time"), "{log}");
+    assert!(log.ends_with(" status: timed_out\n"), "{log}");
+}
+
+#[test]
+fn ctrl_c_ends_a_job_that_catches_its_stop() {
+    let start = std::time::Instant::now();
+    let child = Command::new(env!("CARGO_BIN_EXE_tide"))
+        .args(["run", "tests/fixtures/pcall_escape.lua"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn tide");
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .expect("kill runs");
+    let out = child.wait_with_output().expect("tide exits");
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    assert!(start.elapsed() < std::time::Duration::from_secs(20));
+    assert!(
+        stdout(&out).ends_with(" status: cancelled\n"),
+        "{}",
+        stdout(&out)
+    );
+}
+
+#[test]
+fn a_second_ctrl_c_kills_the_job_and_exits_at_once() {
+    let start = std::time::Instant::now();
+    let child = Command::new(env!("CARGO_BIN_EXE_tide"))
+        .args(["run", "tests/fixtures/pcall_escape.lua"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn tide");
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    for _ in 0..2 {
+        Command::new("kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .expect("kill runs");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+    let out = child.wait_with_output().expect("tide exits");
+    assert_eq!(code(&out), 130);
+    assert!(start.elapsed() < std::time::Duration::from_secs(10));
+}
