@@ -279,3 +279,71 @@ fn log_lines_are_numbered_and_timestamped() {
     }
     assert!(log.contains("$ echo fetching main\n"), "{log}");
 }
+
+#[test]
+fn function_steps_get_ctx_and_can_log() {
+    let out = tide(&["run", "tests/fixtures/function_steps.lua"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let log = stdout(&out);
+    assert!(log.contains(" job function_steps out dist\n"), "{log}");
+    assert!(log.contains(" task nil\n"), "{log}");
+    assert!(log.contains(" notify: done\n"), "{log}");
+}
+
+#[test]
+fn cmd_raises_on_failure_and_stops_the_run() {
+    let out = tide(&["run", "tests/fixtures/cmd_fails.lua"]);
+    assert_eq!(code(&out), 1);
+    let log = stdout(&out);
+    assert!(log.contains("step `work` failed"), "{log}");
+    assert!(!log.contains(" never\n"), "{log}");
+}
+
+#[test]
+fn cmd_ignore_failure_returns_ok_and_code() {
+    let out = tide(&["run", "tests/fixtures/cmd_ignore_failure.lua"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(stdout(&out).contains(" ok false 1\n"), "{}", stdout(&out));
+}
+
+#[test]
+fn cmd_capture_returns_stdout_and_still_logs_it() {
+    let out = tide(&["run", "tests/fixtures/cmd_capture.lua"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let log = stdout(&out);
+    assert!(log.contains("$ echo hi\n"), "{log}");
+    assert!(log.contains(" got hi\n"), "{log}");
+    assert_eq!(
+        log.lines()
+            .filter(|l| l.splitn(3, ' ').nth(2) == Some("hi"))
+            .count(),
+        1,
+        "{log}"
+    );
+}
+
+#[test]
+fn cmd_log_and_notify_are_refused_while_loading() {
+    for global in ["cmd", "log", "notify"] {
+        let out = tide(&[
+            "run",
+            "--check",
+            &format!("tests/fixtures/load_{global}.lua"),
+        ]);
+        assert_eq!(code(&out), 2, "{global}");
+        let err = stderr(&out);
+        assert!(
+            err.contains(&format!("`{global}` is only usable inside a step")),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn a_nil_in_cmd_argv_is_an_error_not_a_shorter_command() {
+    let out = tide(&["run", "tests/fixtures/cmd_nil_arg.lua"]);
+    assert_eq!(code(&out), 1);
+    let log = stdout(&out);
+    assert!(log.contains("step `work` failed"), "{log}");
+    assert!(!log.contains("$ echo\n"), "{log}");
+}

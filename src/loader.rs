@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
-use mlua::{Lua, LuaOptions, StdLib, Table, UserData, Value};
+use mlua::{Lua, LuaOptions, MultiValue, StdLib, Table, UserData, Value};
 
 const MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 
@@ -112,8 +112,9 @@ impl fmt::Display for Job {
     }
 }
 
-/// A fresh Lua state: the safe base functions, `string`, `table`, `math` and `os.time/date/getenv`.
-fn sandbox() -> mlua::Result<Lua> {
+/// A fresh Lua state: the safe base functions, `string`, `table`, `math` and `os.time/date/getenv`,
+/// plus `cmd`, `log` and `notify` as stubs that refuse to run while the file loads.
+pub(crate) fn sandbox() -> mlua::Result<Lua> {
     let lua = Lua::new_with(
         StdLib::STRING | StdLib::TABLE | StdLib::MATH | StdLib::OS,
         LuaOptions::default(),
@@ -140,6 +141,15 @@ fn sandbox() -> mlua::Result<Lua> {
     }
     globals.set("os", safe_os)?;
     globals.set("required", lua.create_function(|_, ()| Ok(Required))?)?;
+    // Only usable inside a step: the runner replaces these with the real versions.
+    for name in ["cmd", "log", "notify"] {
+        let stub = lua.create_function(move |_, _: MultiValue| -> mlua::Result<()> {
+            Err(mlua::Error::RuntimeError(format!(
+                "`{name}` is only usable inside a step"
+            )))
+        })?;
+        globals.set(name, stub)?;
+    }
     Ok(lua)
 }
 
@@ -147,7 +157,7 @@ const KEYS: [&str; 3] = ["params", "steps", "always"];
 const BAD_RUN: &str = "run must be a function or a non-empty list of strings";
 
 /// Lua error text without the traceback mlua appends to runtime errors.
-fn lua_err(e: mlua::Error) -> String {
+pub(crate) fn lua_err(e: mlua::Error) -> String {
     let text = e.to_string();
     text.split("\nstack traceback:")
         .next()

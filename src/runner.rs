@@ -1,8 +1,14 @@
+use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::process::Command;
+use std::io;
+use std::path::Path;
+use std::process::{Command, Output};
+use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::loader::{Job, Run, fill};
+use mlua::{Function, Lua, MultiValue, Table, Value};
+
+use crate::loader::{self, Job, Run, fill};
 
 #[derive(Debug, PartialEq)]
 pub enum Outcome {
@@ -75,47 +81,182 @@ fn utc_timestamp(secs: u64) -> String {
     )
 }
 
-/// Runs the steps in order and stops at the first failure. `always` is not run yet.
-pub fn run(job: &Job, params: &BTreeMap<String, String>) -> Outcome {
-    let mut log = Log::default();
-    for step in &job.steps {
-        let argv: Option<Vec<String>> = match &step.run {
-            Run::Command(args) => args.iter().map(|arg| fill(arg, params)).collect(),
-            Run::Function => {
-                log.line(&format!(
-                    "step `{}` failed: function steps are not supported yet",
-                    step.name
+/// The run log, shared with the Lua globals that write to it.
+type SharedLog = Rc<RefCell<Log>>;
+
+/// Runs `argv`, echoing it and logging its output. Output is buffered whole in memory
+/// (shortcut: no size cap, no deadline, no env scrubbing; upgrade with #9 and #10).
+fn exec(log: &mut Log, argv: &[String]) -> io::Result<Output> {
+    log.line(&format!("$ {}", argv.join(" ")));
+    let out = Command::new(&argv[0]).args(&argv[1..]).output()?;
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        log.line(line);
+    }
+    for line in String::from_utf8_lossy(&out.stderr).lines() {
+        log.line(line);
+    }
+    Ok(out)
+}
+
+/// `cmd`, `log` and `notify` for a step. The runner's versions replace the load-time stubs.
+fn install_globals(lua: &Lua, log: &SharedLog) -> mlua::Result<()> {
+    let globals = lua.globals();
+
+    let shared = Rc::clone(log);
+    globals.set(
+        "log",
+        lua.create_function(move |_, args: MultiValue| {
+            let text: Vec<String> = args
+                .iter()
+                .map(Value::to_string)
+                .collect::<mlua::Result<_>>()?;
+            shared.borrow_mut().line(&text.join(" "));
+            Ok(())
+        })?,
+    )?;
+
+    let shared = Rc::clone(log);
+    globals.set(
+        "notify",
+        lua.create_function(move |_, message: String| {
+            shared.borrow_mut().line(&format!("notify: {message}"));
+            Ok(())
+        })?,
+    )?;
+
+    let shared = Rc::clone(log);
+    globals.set(
+        "cmd",
+        lua.create_function(move |lua, (argv, opts): (Table, Option<Table>)| {
+            // A hole (nil) would make sequence_values stop early and run a shorter command.
+            let len = argv.raw_len();
+            if argv.pairs::<Value, Value>().count() != len {
+                return Err(mlua::Error::RuntimeError(
+                    "cmd argv must be a list of strings".into(),
                 ));
-                return Outcome::Failed;
             }
-        };
-        let Some(argv) = argv else {
-            log.line(&format!(
-                "step `{}` failed: a placeholder has no value",
-                step.name
-            ));
+            let argv: Vec<String> = (1..=len)
+                .map(|i| argv.get(i))
+                .collect::<mlua::Result<_>>()?;
+            if argv.is_empty() {
+                return Err(mlua::Error::RuntimeError(
+                    "cmd needs a program to run".into(),
+                ));
+            }
+            let flag = |name: &str| -> mlua::Result<bool> {
+                Ok(match &opts {
+                    Some(opts) => opts.get::<Option<bool>>(name)?.unwrap_or(false),
+                    None => false,
+                })
+            };
+            let (ignore_failure, capture) = (flag("ignore_failure")?, flag("capture")?);
+
+            let out = exec(&mut shared.borrow_mut(), &argv)
+                .map_err(|e| mlua::Error::RuntimeError(format!("cannot run `{}`: {e}", argv[0])))?;
+            let ok = out.status.success();
+            if !ok && !ignore_failure {
+                return Err(mlua::Error::RuntimeError(format!("cmd: {}", out.status)));
+            }
+            let result = lua.create_table()?;
+            result.set("ok", ok)?;
+            result.set("code", out.status.code())?;
+            if capture {
+                result.set("out", String::from_utf8_lossy(&out.stdout).into_owned())?;
+            }
+            Ok(result)
+        })?,
+    )?;
+    Ok(())
+}
+
+/// A fresh Lua state with the globals installed, the job file loaded again (§4.7, §7.4), and
+/// the function of each step (`None` for command steps), in step order.
+fn load_steps(
+    path: &str,
+    source: &str,
+    log: &SharedLog,
+) -> mlua::Result<(Lua, Vec<Option<Function>>)> {
+    let lua = loader::sandbox()?;
+    let root: Table = lua.load(source).set_name(format!("@{path}")).eval()?;
+    // Installed after the file runs, so top-level code never reaches the real commands.
+    install_globals(&lua, log)?;
+    let mut functions = Vec::new();
+    for step in root.get::<Table>("steps")?.sequence_values::<Table>() {
+        functions.push(match step?.get::<Value>("run")? {
+            Value::Function(f) => Some(f),
+            _ => None,
+        });
+    }
+    Ok((lua, functions))
+}
+
+/// The `ctx` passed to a function step. Phase 1 has no git, runs or UI, so those are placeholders.
+// shortcut: job.name is the file stem, job.path is empty, schedule is nil, run_id and
+// run_number are fixed, git is empty;
+// upgrade with the database and git milestones (M4, M5).
+fn make_ctx(lua: &Lua, job_name: &str, params: &BTreeMap<String, String>) -> mlua::Result<Table> {
+    let ctx = lua.create_table()?;
+    let values = lua.create_table()?;
+    for (name, value) in params {
+        values.set(name.as_str(), value.as_str())?;
+    }
+    ctx.set("params", values)?;
+    let info = lua.create_table()?;
+    info.set("name", job_name)?;
+    info.set("path", "")?;
+    ctx.set("job", info)?;
+    ctx.set("git", lua.create_table()?)?;
+    ctx.set("run_id", "local")?;
+    ctx.set("run_number", 1)?;
+    Ok(ctx)
+}
+
+/// Runs the steps in order and stops at the first failure. `always` is not run yet.
+pub fn run(path: &str, source: &str, job: &Job, params: &BTreeMap<String, String>) -> Outcome {
+    let log: SharedLog = Rc::default();
+    let job_name = Path::new(path)
+        .file_stem()
+        .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+    let (lua, functions) = match load_steps(path, source, &log) {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            log.borrow_mut()
+                .line(&format!("cannot start run: {}", loader::lua_err(e)));
             return Outcome::Failed;
+        }
+    };
+
+    if functions.len() != job.steps.len() {
+        log.borrow_mut()
+            .line("cannot start run: the job file no longer matches its check");
+        return Outcome::Failed;
+    }
+    for (step, function) in job.steps.iter().zip(&functions) {
+        let result = match (&step.run, function) {
+            (Run::Command(args), _) => {
+                match args
+                    .iter()
+                    .map(|arg| fill(arg, params))
+                    .collect::<Option<Vec<_>>>()
+                {
+                    Some(argv) => exec(&mut log.borrow_mut(), &argv)
+                        .map_err(|e| e.to_string())
+                        .and_then(|out| match out.status.success() {
+                            true => Ok(()),
+                            false => Err(out.status.to_string()),
+                        }),
+                    None => Err("a placeholder has no value".into()),
+                }
+            }
+            (Run::Function, Some(f)) => make_ctx(&lua, &job_name, params)
+                .and_then(|ctx| f.call::<()>(ctx))
+                .map_err(loader::lua_err),
+            (Run::Function, None) => Err("the step has no function".into()),
         };
-        log.line(&format!("$ {}", argv.join(" ")));
-        // shortcut: output is buffered whole in memory, logged after the step ends, stdout then
-        // stderr, with no size cap, deadline or env scrubbing; upgrade with #9 and #10.
-        match Command::new(&argv[0]).args(&argv[1..]).output() {
-            Ok(out) => {
-                for line in String::from_utf8_lossy(&out.stdout).lines() {
-                    log.line(line);
-                }
-                for line in String::from_utf8_lossy(&out.stderr).lines() {
-                    log.line(line);
-                }
-                if !out.status.success() {
-                    log.line(&format!("step `{}` failed: {}", step.name, out.status));
-                    return Outcome::Failed;
-                }
-            }
-            Err(e) => {
-                log.line(&format!("step `{}` failed: {e}", step.name));
-                return Outcome::Failed;
-            }
+        if let Err(message) = result {
+            log.borrow_mut()
+                .line(&format!("step `{}` failed: {message}", step.name));
+            return Outcome::Failed;
         }
     }
     Outcome::Passed

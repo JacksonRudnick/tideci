@@ -75,7 +75,7 @@ pub fn run() {
                         .join("\n"),
                 )
             });
-            if runner::run(&job, &values) == Outcome::Failed {
+            if runner::run(&path, &source, &job, &values) == Outcome::Failed {
                 exit(FAILED);
             }
         }
