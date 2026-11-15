@@ -110,7 +110,7 @@ async fn plan(pool: &SqlitePool) -> db::Result<(usize, Vec<i64>, Vec<(i64, i64)>
 }
 
 /// How long running runs get to stop, `always` included, before their jobs are killed.
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(60);
 
 /// How long killed runs get to record their end, before they are marked interrupted.
 const KILL_WAIT: Duration = Duration::from_secs(5);

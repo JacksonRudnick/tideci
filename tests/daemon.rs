@@ -937,10 +937,10 @@ fn sigterm_with_a_hanging_always_exits_within_the_grace_and_marks_the_run_interr
     wait_for_status(&data, "game", number, "running");
     thread::sleep(Duration::from_millis(300));
 
-    // The steps are cancelled, then `always` gets 30s in all before its job is killed.
+    // The steps are cancelled, then `always` gets the 60s grace before its job is killed.
     let took = stop_with(&mut daemon, libc::SIGTERM);
-    assert!(took >= Duration::from_secs(25), "{took:?}");
-    assert!(took < Duration::from_secs(45), "{took:?}");
+    assert!(took >= Duration::from_secs(55), "{took:?}");
+    assert!(took < Duration::from_secs(75), "{took:?}");
     let listing = text(&dev(&data, &["list-runs", "game"]));
     assert!(listing.contains(" interrupted "), "{listing}");
     assert!(

@@ -19,6 +19,11 @@ pub struct RunLog {
 }
 
 impl RunLog {
+    /// The text with every secret seen so far masked. Anything stored outside the log uses this.
+    pub fn mask(&self, text: &str) -> String {
+        mask(text, &self.secrets)
+    }
+
     /// Masks `secret` in every line from now on.
     pub fn hide(&mut self, secret: &str) {
         if !secret.is_empty() {

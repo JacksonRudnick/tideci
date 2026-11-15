@@ -128,10 +128,10 @@ fn run_job(
                     format!("the fetch failed and there is no {target}: {e}"),
                 );
             };
-            let warning = format!(
+            let warning = log.mask(&format!(
                 "fetch failed, using the saved copy at {}: {e}",
                 saved.commit_sha
-            );
+            ));
             log.print_past_cap(&warning);
             let _ = handle.block_on(runs::set_fetch_warning(pool, run.run_id, &warning));
             let fetched = Fetched {
@@ -155,7 +155,7 @@ fn run_job(
     let loaded = match loader::load(&file) {
         Ok(loaded) => loaded,
         Err(errors) => {
-            let text = errors.join("\n");
+            let text = log.mask(&errors.join("\n"));
             let _ = handle.block_on(jobs::set_config_error(pool, job.id, Some(&text)));
             return fail(log, Outcome::ConfigError, text);
         }
@@ -251,6 +251,7 @@ fn run_job(
 
 /// Logs the error and returns it with the outcome.
 fn fail(log: &mut RunLog, outcome: Outcome, error: String) -> (Outcome, Option<String>) {
+    let error = log.mask(&error);
     log.print_past_cap(&error);
     (outcome, Some(error))
 }

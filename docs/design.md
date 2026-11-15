@@ -30,7 +30,7 @@ Package/repo: `tideci`. Binary/command: `tide`.
 - **Data:** one bind-mounted host folder (e.g. `/srv/tideci` → `/data`). It holds the database, job folders, logs, and the SSH key.
 - **User:** runs as a non-root user. User and group IDs are set by env vars so permissions on the bind mount work.
 - **Reverse proxy:** served behind nginx on a subdomain (e.g. `tide.home.lan`). The log stream route needs `proxy_buffering off`.
-- **Stopping:** Docker's stop timeout should be set to at least the shutdown wait (§7.7), e.g. `stop_grace_period: 40s`.
+- **Stopping:** Docker's stop timeout should be set to at least the shutdown wait (§7.7), e.g. `stop_grace_period: 70s`.
 
 ### 2.1 Startup config
 
@@ -266,7 +266,7 @@ At run time the file is loaded again in a fresh state on the run's thread (§7.1
 ### 7.3 Statuses
 
 `queued` → `running` → one of:
-`passed`, `failed`, `timed_out`, `cancelled`, `config_error`, `interrupted`
+`passed`, `failed`, `timed_out`, `cancelled`, `config_error`, `interrupted`, `skipped`
 
 A scheduled trigger over the queue cap is recorded directly as `skipped` and never runs (§6). A queued run that is cancelled becomes `cancelled` without starting.
 
@@ -307,7 +307,7 @@ A scheduled trigger over the queue cap is recorded directly as `skipped` and nev
 - **Startup:** any run still `running` becomes `interrupted` (it was killed by a crash). `always` cannot run for these; it is best-effort. Queued runs stay queued.
 - **Shutdown (SIGTERM):**
   1. Stop starting new runs.
-  2. Cancel running jobs and let `always` run within a short grace period, up to 30s total.
+  2. Cancel running jobs and let `always` run within a grace period of 60s total.
   3. Kill the remaining process groups.
   4. Mark runs that didn't finish as `interrupted`, with a note.
 - There are no per-step timeouts; the run deadline is the only one.
@@ -512,51 +512,40 @@ Uses sqlx, WAL mode, and numbered migration files.
 
 ## 13. Module layout
 
+As built in phase 2. The phase 3 web modules and the notifier are still to come.
+
 ```
 src/
-  main.rs            startup, config, shutdown handling
-  cli.rs             `tide serve`, `tide reset-password`, `tide run <file>` (dev)
-  config.rs          listen address, data dir, env overrides
+  main.rs            module declarations
+  cli.rs             `tide run`, `tide serve`, `tide dev`, `tide public-key`, exit codes
+  config.rs          data folder, layout folders, queue cap (env, tideci.toml)
+  server.rs          `tide serve`: startup, shutdown signals, runs the dispatcher
+  dispatcher.rs      queue, concurrency limit, one run per job, cancel, shutdown
+  lifecycle.rs       one run from fetch to final status (§7.4)
+  supervisor.rs      follows the job process: stops, kills, step events, the log
+  log.rs             run log: numbering, timestamps, masking, size cap
+  mask.rs            secret masking
+  protocol.rs        messages between supervisor and job process, outcomes
+  runner.rs          the job process: loads and runs the Lua steps
+  globals.rs         cmd, log and notify inside a step
+  process.rs         one command: spawn in its own group, stream output, kill
+  loader.rs          job file loading, validation, sandbox (§4.6, §4.7)
+  params.rs          param merge
+  stop.rs            stop requests and the per-run Cancel signal
+  poll.rs            channel polling shared by supervisor and job process
+  git.rs             partial sparse clone, fetch of the job file (§5.2)
+  ssh.rs             tideci's key, built-in known_hosts, GIT_SSH_COMMAND
+  dev.rs             `tide dev` commands
   db/
-    mod.rs           pool, WAL setup
-    migrations/      numbered .sql files
-    queries/         one file per table group
-  scheduler.rs       cron, timezone, catch-up, enqueue
-  dispatcher.rs      queue, concurrency, start/cancel, crash recovery
-  runner/
-    mod.rs           run lifecycle (§7.4)
-    lua.rs           state creation, sandbox, limits, instruction hook
-    loader.rs        load and validate job tables (§4.7)
-    template.rs      {{placeholder}} pieces and filling
-    params.rs        merge order
-    process.rs       spawn, pipes, process group kill
-    mask.rs          secret masking
-    globals/
-      cmd.rs
-      log.rs
-      notify.rs
-      required.rs
-  git.rs             SSH key, known_hosts, partial clone, fetch file
-  logs.rs            log writer, broadcast registry, retention cleanup
-  notify/
-    mod.rs           Notifier trait
-    ntfy.rs
-  export.rs          TOML + age, preview, merge
-  web/
-    mod.rs           router, state
-    auth.rs          login, sessions, setup code
-    setup.rs         first-time setup
-    tree.rs          folders and jobs
-    jobs.rs          job page, settings, run now, refresh
-    runs.rs          history, run page, diff
-    sse.rs           live logs
-    workspace.rs     file browser
-    settings.rs
-templates/           askama templates
-static/              htmx, css
+    mod.rs           pool, WAL, migrations, time helper
+    migrations/      0001_init.sql (§12 tables), 0002_cancel.sql
+    jobs.rs          folders, jobs, env, overrides, params, job file versions
+    runs.rs          queue, claims, run steps and params, cancel requests
+    settings.rs      settings table (max_concurrent)
+.sqlx/               committed query data, checked in CI
 ```
 
----
+Not yet built: `scheduler.rs`, `logs.rs` (live broadcast, retention), `notify/`, `export.rs`, `web/`, `templates/`, `static/`.
 
 ## 14. Build order
 

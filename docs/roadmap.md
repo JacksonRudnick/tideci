@@ -105,7 +105,7 @@ Goal: tideci runs as a service, stores jobs and runs, and fetches job files from
 - [x] Logs written to `jobs/<id>/runs/<n>.log`
 - [x] Params merge with saved overrides (§4.2), required check, saved per run
 - [x] Startup recovery: `running` → `interrupted`
-- [x] Shutdown: stop new runs, cancel running jobs and run `always` within the grace period (30s total), kill, mark interrupted
+- [x] Shutdown: stop new runs, cancel running jobs and run `always` within the grace period (60s total), kill, mark interrupted
 - [x] Dev CLI: `tide dev run <job>`, `tide dev cancel <run>`
 
 **Done when:** 5 jobs queued at once with a limit of 2 run correctly, killing the daemon mid-run leaves `interrupted` runs after restart, and `docker stop`-style shutdown works.
