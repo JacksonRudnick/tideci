@@ -17,3 +17,15 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+
+  sqlx:
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_URL: sqlite:ci.db
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install sqlx-cli --version 0.9.0 --locked --no-default-features --features sqlite,rustls
+      - run: sqlx database create && sqlx migrate run --source src/db/migrations
+      - run: cargo sqlx prepare --check -- --all-targets

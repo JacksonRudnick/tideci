@@ -8,10 +8,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 
+use crate::dev;
 use crate::loader::{self, JobFile};
 use crate::params::merge_params;
 use crate::protocol::{CommandEnv, JobStart, Outcome, RunContext};
 use crate::runner;
+use crate::server;
 use crate::stop::Cancel;
 use crate::supervisor::{self, RunConfig};
 
@@ -105,6 +107,11 @@ enum Command {
     },
     /// Start the server
     Serve,
+    /// Operator commands that work on the database directly
+    Dev {
+        #[command(subcommand)]
+        command: dev::DevCommand,
+    },
     /// Runs a job from stdin for `tide run`. Not for direct use.
     #[command(hide = true)]
     ExecJob,
@@ -176,7 +183,12 @@ pub fn run() {
                 code => exit(code),
             }
         }
-        Command::Serve => println!("Serve"),
+        Command::Serve => {
+            server::run().unwrap_or_else(|e| fail(1, format!("tide serve: {e}")));
+        }
+        Command::Dev { command } => {
+            dev::run(command).unwrap_or_else(|e| fail(1, e));
+        }
         Command::ExecJob => runner::exec_job(),
     }
 }

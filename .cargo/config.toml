@@ -1,0 +1,6 @@
+[env]
+# Queries are checked against the committed .sqlx/ data, so builds need no database. After
+# changing a query, regenerate it with sqlx-cli 0.9.0 (see .github/workflows/ci.yml):
+#   DATABASE_URL=sqlite:dev.db sqlx migrate run --source src/db/migrations
+#   DATABASE_URL=sqlite:dev.db cargo sqlx prepare -- --all-targets
+SQLX_OFFLINE = "true"
