@@ -389,3 +389,58 @@ fn an_error_in_always_fails_a_run_that_passed() {
     assert!(log.contains("always failed: "), "{log}");
     assert!(log.contains(" status: failed\n"), "{log}");
 }
+
+fn tide_with_env(args: &[&str], key: &str, value: &str) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_tide"))
+        .args(args)
+        .env(key, value)
+        .output()
+        .expect("failed to run tide")
+}
+
+#[test]
+fn a_chatty_process_on_both_streams_finishes() {
+    let out = tide(&["run", "tests/fixtures/chatty.lua"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(stdout(&out).ends_with(" status: passed\n"));
+}
+
+#[test]
+fn a_secret_param_never_appears_in_output() {
+    let out = tide(&[
+        "run",
+        "tests/fixtures/secret.lua",
+        "--secret-param",
+        "token=hunter2",
+    ]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let (log, err) = (stdout(&out), stderr(&out));
+    assert!(
+        !log.contains("hunter2") && !err.contains("hunter2"),
+        "{log}{err}"
+    );
+    assert!(log.contains("token is ***\n"), "{log}");
+    assert!(log.contains("$ echo ***\n"), "{log}");
+}
+
+#[test]
+fn children_only_see_the_scrubbed_environment() {
+    let out = tide_with_env(
+        &["run", "tests/fixtures/env_scrub.lua"],
+        "TIDE_LEAK_CHECK",
+        "1",
+    );
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let log = stdout(&out);
+    assert!(log.contains(" PATH="), "{log}");
+    assert!(!log.contains("TIDE_LEAK_CHECK"), "{log}");
+}
+
+#[test]
+fn output_past_the_log_cap_gets_one_marker_and_the_run_still_finishes() {
+    let out = tide(&["run", "tests/fixtures/big_output.lua"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let log = stdout(&out);
+    assert_eq!(log.matches("log truncated").count(), 1, "{}", log.len());
+    assert!(log.ends_with(" status: passed\n"));
+}

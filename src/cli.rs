@@ -29,6 +29,10 @@ enum Command {
         /// Override a param for this run, as name=value (repeatable)
         #[arg(long = "param", value_name = "NAME=VALUE")]
         params: Vec<String>,
+        /// Like --param, but the value is masked in the log. It is still visible to other users
+        /// in `ps` and kept in shell history, so prefer --param for anything you cannot expose
+        #[arg(long = "secret-param", value_name = "NAME=VALUE")]
+        secret_params: Vec<String>,
     },
     /// Start the server
     Serve,
@@ -42,6 +46,7 @@ pub fn run() {
             file,
             check,
             params,
+            secret_params,
         } => {
             let path = file.display().to_string();
             let source = std::fs::read_to_string(&file)
@@ -52,19 +57,8 @@ pub fn run() {
                 print!("{job}");
                 return;
             }
-            let overrides: Vec<(String, String)> = params
-                .iter()
-                .map(|p| {
-                    p.split_once('=')
-                        .map(|(name, value)| (name.to_string(), value.to_string()))
-                        .unwrap_or_else(|| {
-                            fail(
-                                CONFIG_ERROR,
-                                format!("--param `{p}` must look like name=value"),
-                            )
-                        })
-                })
-                .collect();
+            let secrets = parse_overrides("--secret-param", &secret_params);
+            let overrides = [parse_overrides("--param", &params), secrets.clone()].concat();
             let values = runner::merge_params(&job, &overrides).unwrap_or_else(|errors| {
                 fail(
                     CONFIG_ERROR,
@@ -75,7 +69,8 @@ pub fn run() {
                         .join("\n"),
                 )
             });
-            match runner::run(&path, &source, &job, &values) {
+            let secret_values: Vec<String> = secrets.into_iter().map(|(_, value)| value).collect();
+            match runner::run(&path, &source, &job, &values, &secret_values) {
                 Outcome::Passed => {}
                 Outcome::Failed => exit(FAILED),
                 Outcome::ConfigError => exit(CONFIG_ERROR),
@@ -83,6 +78,18 @@ pub fn run() {
         }
         Command::Serve => println!("Serve"),
     }
+}
+
+/// Splits each `name=value` argument, exiting as a config error on one without `=`. The message
+/// names only the flag, so a secret typed without `=` is never printed.
+fn parse_overrides(flag: &str, args: &[String]) -> Vec<(String, String)> {
+    args.iter()
+        .map(|arg| {
+            arg.split_once('=')
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .unwrap_or_else(|| fail(CONFIG_ERROR, format!("{flag} must look like name=value")))
+        })
+        .collect()
 }
 
 fn fail(code: i32, err: impl std::fmt::Display) -> ! {

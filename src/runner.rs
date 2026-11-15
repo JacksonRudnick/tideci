@@ -1,14 +1,20 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::io;
+use std::ffi::OsString;
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, ExitStatus, Stdio};
 use std::rc::Rc;
+use std::sync::mpsc;
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mlua::{Function, Lua, MultiValue, Table, Value};
 
 use crate::loader::{self, Job, Run, fill};
+
+/// Largest run log written to the terminal before it is cut off.
+const LOG_CAP: usize = 50 * 1024 * 1024;
 
 #[derive(Debug, PartialEq)]
 pub enum Outcome {
@@ -54,20 +60,75 @@ pub fn merge_params(
     }
 }
 
-/// Numbers and timestamps each line of the run log, printing it to the terminal.
+/// Replaces each secret value in `text` with `***`. Empty values are skipped.
+fn mask(text: &str, secrets: &[String]) -> String {
+    secrets
+        .iter()
+        .filter(|secret| !secret.is_empty())
+        .fold(text.to_string(), |text, secret| {
+            text.replace(secret.as_str(), "***")
+        })
+}
+
+/// Numbers, timestamps and masks each line of the run log, printing it to the terminal. Every
+/// line leaves the run through here, so masking and the size cap apply everywhere.
 #[derive(Default)]
 struct Log {
     lines: usize,
+    bytes: usize,
+    truncated: bool,
+    secrets: Vec<String>,
 }
 
 impl Log {
-    fn line(&mut self, text: &str) {
-        self.lines += 1;
-        let secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        println!("{:04} {} {text}", self.lines, utc_timestamp(secs));
+    fn new(secrets: &[String]) -> Self {
+        Log {
+            secrets: secrets.to_vec(),
+            ..Log::default()
+        }
     }
+
+    /// Writes a line, or once only the truncation marker, after the size cap is reached.
+    fn line(&mut self, text: &str) {
+        if self.truncated {
+            return;
+        }
+        let line = self.format(text);
+        if self.bytes + line.len() + 1 > LOG_CAP {
+            self.truncated = true;
+            println!(
+                "{}",
+                self.format("log truncated: the run log reached its size cap")
+            );
+            return;
+        }
+        self.bytes += line.len() + 1;
+        println!("{line}");
+    }
+
+    /// Writes a line even past the cap, so failures keep their cause after the cap is reached.
+    fn force(&mut self, text: &str) {
+        let line = self.format(text);
+        println!("{line}");
+    }
+
+    /// Writes the final status, unmasked: fixed text that never carries a secret.
+    fn status(&mut self, outcome: &Outcome) {
+        self.lines += 1;
+        println!("{:04} {} status: {}", self.lines, now(), outcome.name());
+    }
+
+    fn format(&mut self, text: &str) -> String {
+        self.lines += 1;
+        format!("{:04} {} {}", self.lines, now(), mask(text, &self.secrets))
+    }
+}
+
+fn now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    utc_timestamp(secs)
 }
 
 /// `secs` since the Unix epoch, as `YYYY-MM-DDTHH:MM:SSZ` (UTC). Civil-date algorithm from
@@ -95,18 +156,87 @@ fn utc_timestamp(secs: u64) -> String {
 /// The run log, shared with the Lua globals that write to it.
 type SharedLog = Rc<RefCell<Log>>;
 
-/// Runs `argv`, echoing it and logging its output. Output is buffered whole in memory
-/// (shortcut: no size cap, no deadline, no env scrubbing; upgrade with #9 and #10).
-fn exec(log: &mut Log, argv: &[String]) -> io::Result<Output> {
-    log.line(&format!("$ {}", argv.join(" ")));
-    let out = Command::new(&argv[0]).args(&argv[1..]).output()?;
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        log.line(line);
+/// The only environment a child gets.
+// shortcut: HOME is the working folder, not a per-job folder; job env vars and GIT_SSH_COMMAND
+// do not exist until the job model and git land (M3, M5).
+fn scrubbed_env() -> io::Result<Vec<(&'static str, OsString)>> {
+    let mut env = Vec::new();
+    for key in ["PATH", "LANG"] {
+        if let Some(value) = std::env::var_os(key) {
+            env.push((key, value));
+        }
     }
-    for line in String::from_utf8_lossy(&out.stderr).lines() {
-        log.line(line);
+    env.push(("HOME", std::env::current_dir()?.into_os_string()));
+    Ok(env)
+}
+
+/// Longest piece of a child's output read at once. A longer line is split, so a stream with no
+/// newlines cannot grow the memory of the run.
+const MAX_LINE: u64 = 64 * 1024;
+
+/// Copies one child stream to the channel a line at a time, so the stream is always drained.
+/// The channel is bounded, so a slow terminal slows the child down instead of queuing its output.
+fn pump<R: Read>(source: R, is_stdout: bool, tx: mpsc::SyncSender<(bool, String)>) {
+    let mut reader = BufReader::new(source);
+    loop {
+        let mut line = Vec::new();
+        match (&mut reader).take(MAX_LINE).read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        if line.last() == Some(&b'\n') {
+            line.pop();
+        }
+        let text = String::from_utf8_lossy(&line).into_owned();
+        if tx.send((is_stdout, text)).is_err() {
+            break;
+        }
     }
-    Ok(out)
+}
+
+/// What a finished command left behind: its exit status and, with `capture`, its stdout.
+struct Ran {
+    status: ExitStatus,
+    out: Option<String>,
+}
+
+/// Echoes and runs `argv` with the scrubbed environment, logging its output as it arrives.
+/// stdout and stderr are read on their own threads, so neither pipe can fill up and stall the
+/// child. Output is kept only when `capture` is set.
+// shortcut: no deadline or process group yet, so a background child that keeps the pipes open
+// holds the run until it exits; upgrade with #10.
+fn exec(log: &SharedLog, argv: &[String], capture: bool) -> io::Result<Ran> {
+    log.borrow_mut().line(&format!("$ {}", argv.join(" ")));
+    let mut child = Command::new(&argv[0])
+        .args(&argv[1..])
+        .env_clear()
+        .envs(scrubbed_env()?)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let (tx, rx) = mpsc::sync_channel(256);
+    let tx_err = tx.clone();
+    if let Some(stdout) = child.stdout.take() {
+        thread::spawn(move || pump(stdout, true, tx));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        thread::spawn(move || pump(stderr, false, tx_err));
+    }
+
+    // Captured output is kept up to the log cap, so a huge capture cannot exhaust memory.
+    let mut out = capture.then(String::new);
+    for (is_stdout, line) in rx {
+        if let (true, Some(out)) = (is_stdout, out.as_mut())
+            && out.len() + line.len() < LOG_CAP
+        {
+            out.push_str(&line);
+            out.push('\n');
+        }
+        log.borrow_mut().line(&line);
+    }
+    let status = child.wait()?;
+    Ok(Ran { status, out })
 }
 
 /// `cmd`, `log` and `notify` for a step. The runner's versions replace the load-time stubs.
@@ -162,17 +292,17 @@ fn install_globals(lua: &Lua, log: &SharedLog) -> mlua::Result<()> {
             };
             let (ignore_failure, capture) = (flag("ignore_failure")?, flag("capture")?);
 
-            let out = exec(&mut shared.borrow_mut(), &argv)
+            let ran = exec(&shared, &argv, capture)
                 .map_err(|e| mlua::Error::RuntimeError(format!("cannot run `{}`: {e}", argv[0])))?;
-            let ok = out.status.success();
+            let ok = ran.status.success();
             if !ok && !ignore_failure {
-                return Err(mlua::Error::RuntimeError(format!("cmd: {}", out.status)));
+                return Err(mlua::Error::RuntimeError(format!("cmd: {}", ran.status)));
             }
             let result = lua.create_table()?;
             result.set("ok", ok)?;
-            result.set("code", out.status.code())?;
-            if capture {
-                result.set("out", String::from_utf8_lossy(&out.stdout).into_owned())?;
+            result.set("code", ran.status.code())?;
+            if let Some(out) = ran.out {
+                result.set("out", out)?;
             }
             Ok(result)
         })?,
@@ -214,8 +344,7 @@ fn load_steps(path: &str, source: &str, log: &SharedLog) -> mlua::Result<Loaded>
 
 /// The `ctx` passed to a function step. Phase 1 has no git, runs or UI, so those are placeholders.
 // shortcut: job.name is the file stem, job.path is empty, schedule is nil, run_id and
-// run_number are fixed, git is empty;
-// upgrade with the database and git milestones (M4, M5).
+// run_number are fixed, git is empty; upgrade with the database and git milestones (M4, M5).
 fn make_ctx(lua: &Lua, job_name: &str, params: &BTreeMap<String, String>) -> mlua::Result<Table> {
     let ctx = lua.create_table()?;
     let values = lua.create_table()?;
@@ -234,8 +363,15 @@ fn make_ctx(lua: &Lua, job_name: &str, params: &BTreeMap<String, String>) -> mlu
 }
 
 /// Runs the steps in order, stopping at the first failure, then `always` whatever happened.
-pub fn run(path: &str, source: &str, job: &Job, params: &BTreeMap<String, String>) -> Outcome {
-    let log: SharedLog = Rc::default();
+/// Every value in `secrets` is masked wherever it would appear in the log.
+pub fn run(
+    path: &str,
+    source: &str,
+    job: &Job,
+    params: &BTreeMap<String, String>,
+    secrets: &[String],
+) -> Outcome {
+    let log: SharedLog = Rc::new(RefCell::new(Log::new(secrets)));
     let job_name = Path::new(path)
         .file_stem()
         .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
@@ -263,11 +399,11 @@ pub fn run(path: &str, source: &str, job: &Job, params: &BTreeMap<String, String
                     .map(|arg| fill(arg, params))
                     .collect::<Option<Vec<_>>>()
                 {
-                    Some(argv) => exec(&mut log.borrow_mut(), &argv)
+                    Some(argv) => exec(&log, &argv, false)
                         .map_err(|e| e.to_string())
-                        .and_then(|out| match out.status.success() {
+                        .and_then(|ran| match ran.status.success() {
                             true => Ok(()),
-                            false => Err(out.status.to_string()),
+                            false => Err(ran.status.to_string()),
                         }),
                     None => Err("a placeholder has no value".into()),
                 }
@@ -279,7 +415,7 @@ pub fn run(path: &str, source: &str, job: &Job, params: &BTreeMap<String, String
         };
         if let Err(message) = result {
             log.borrow_mut()
-                .line(&format!("step `{}` failed: {message}", step.name));
+                .force(&format!("step `{}` failed: {message}", step.name));
             outcome = Outcome::Failed;
             failed_step = Some(step.name.clone());
             break;
@@ -296,7 +432,7 @@ pub fn run(path: &str, source: &str, job: &Job, params: &BTreeMap<String, String
             })
             .map_err(loader::lua_err);
         if let Err(message) = result {
-            log.borrow_mut().line(&format!("always failed: {message}"));
+            log.borrow_mut().force(&format!("always failed: {message}"));
             // A broken `always` never hides a step failure, but it fails a run that passed.
             if outcome == Outcome::Passed {
                 outcome = Outcome::Failed;
@@ -308,19 +444,45 @@ pub fn run(path: &str, source: &str, job: &Job, params: &BTreeMap<String, String
 
 /// Logs the final status, which the CLI turns into the exit code.
 fn finish(log: &SharedLog, outcome: Outcome) -> Outcome {
-    log.borrow_mut()
-        .line(&format!("status: {}", outcome.name()));
+    log.borrow_mut().status(&outcome);
     outcome
 }
 
 #[cfg(test)]
 mod tests {
-    use super::utc_timestamp;
+    use super::{MAX_LINE, mask, pump, utc_timestamp};
+    use std::io::{self, Read};
+    use std::sync::mpsc;
+    use std::thread;
 
     #[test]
     fn timestamps_are_utc_iso_8601() {
         assert_eq!(utc_timestamp(0), "1970-01-01T00:00:00Z");
         assert_eq!(utc_timestamp(1_763_000_000), "2025-11-13T02:13:20Z");
         assert_eq!(utc_timestamp(951_782_400), "2000-02-29T00:00:00Z");
+    }
+
+    #[test]
+    fn a_stream_without_newlines_is_split_into_bounded_pieces() {
+        let (tx, rx) = mpsc::sync_channel(4);
+        let source = io::repeat(b'x').take(3 * MAX_LINE + 7);
+        let reader = thread::spawn(move || pump(source, true, tx));
+        let pieces: Vec<String> = rx.iter().map(|(_, piece)| piece).collect();
+        reader.join().unwrap();
+        assert!(
+            pieces.iter().all(|p| p.len() as u64 <= MAX_LINE),
+            "pieces too long"
+        );
+        assert_eq!(
+            pieces.iter().map(String::len).sum::<usize>() as u64,
+            3 * MAX_LINE + 7
+        );
+    }
+
+    #[test]
+    fn secrets_are_masked_and_empty_ones_are_ignored() {
+        let secrets = ["hunter2".to_string(), String::new()];
+        assert_eq!(mask("a hunter2 b", &secrets), "a *** b");
+        assert_eq!(mask("abc", &secrets), "abc");
     }
 }
