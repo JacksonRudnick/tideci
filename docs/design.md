@@ -24,7 +24,7 @@ Package/repo: `tideci`. Binary/command: `tide`.
 
 ## 2. Deployment
 
-- Ships as a Docker image. The image is slim: tideci, `git`, `ssh`, basic shell tools.
+- Ships as a Docker image. The image is slim (Debian slim, so images built `FROM` it can use apt): tideci, `git`, `ssh`, basic shell tools. Published for linux/amd64 and linux/arm64. Lua and SQLite are vendored (compiled in), so there are no system library dependencies.
 - **Tools for jobs:** you build your own image `FROM` the tideci image and add what your jobs need (cargo, node, etc).
 - **Optional:** mount the Docker socket so jobs can `docker run` other images. This is effectively root on the host, so it's off unless you set it up.
 - **Data:** one bind-mounted host folder (e.g. `/srv/tideci` → `/data`). It holds the database, job folders, logs, and the SSH key.
@@ -40,8 +40,10 @@ Only settings needed before the web server starts live outside the database:
 |---|---|---|
 | Listen address | `0.0.0.0:8080` | `TIDE_LISTEN` |
 | Data folder | `/data` | `TIDE_DATA_DIR` |
+| Scheduled queue cap (per job, see §6) | `10` | `TIDE_QUEUE_CAP` (`queue_cap` in toml) |
+| Trust proxy (use `X-Forwarded-For` for login throttling, §10.1) | off | `TIDE_TRUST_PROXY` |
 
-An optional `tideci.toml` in the data folder can set these too. Env vars win.
+An optional `tideci.toml` in the data folder can set these too. Env vars win. The queue cap can be overridden per job on the job page.
 
 Everything else is stored in the database and set in the UI. First-time setup asks for these with defaults filled in:
 
@@ -50,7 +52,8 @@ Everything else is stored in the database and set in the UI. First-time setup as
 | Base URL (for links in alerts) | none, asked |
 | Timezone | `UTC` |
 | Max concurrent runs | `2` |
-| Log retention | 30 days |
+| Log retention | 30 days (or the last 10 runs per job, whichever keeps more) |
+| Max log size per run | 50 MB |
 
 ---
 
@@ -73,7 +76,7 @@ Everything else is stored in the database and set in the UI. First-time setup as
     known_hosts
   jobs/
     <job_id>/
-      job.lua          (latest fetched job file)
+      job.lua          (cache of the version in use; the source of truth is job_file_versions)
       .gitcache/       (partial clone, hidden in UI)
       workspace/       (steps run here; persists between runs)
       runs/
@@ -125,7 +128,7 @@ return {
 
   always = function(ctx)
     if ctx.status ~= "passed" then
-      notify(ctx.task.name .. " ended with " .. ctx.status)
+      notify(ctx.job.name .. " ended with " .. ctx.status)
     end
   end,
 }
@@ -157,8 +160,8 @@ return {
 | Field | Meaning |
 |---|---|
 | `ctx.params` | Final merged params |
-| `ctx.task` | Job info: `name`, `path` (UI folder path), `schedule` |
-| `ctx.git` | `repo`, `branch`, `commit` of the **job file** |
+| `ctx.job` | Job info: `name`, `path` (UI folder path), `schedule` |
+| `ctx.git` | `repo`, `branch`, `commit` of the **job file version** |
 | `ctx.run_id`, `ctx.run_number` | Run identifiers |
 | `ctx.status` | In `always` only: `passed`, `failed`, `timed_out`, `cancelled` |
 | `ctx.failed_step` | In `always` only: name of the failed step, or nil |
@@ -180,6 +183,8 @@ Allowed: `string`, `table`, `math`, and `os.time`, `os.date`, `os.getenv`.
 Not allowed: `io`, `require`, the rest of `os`, `load`/`dofile`.
 
 Anything that touches files or the system goes through `cmd`, so it shows up in the run log.
+
+The sandbox is a guard rail, not a security boundary (see §15): `cmd` runs arbitrary processes as the tideci user.
 
 Limits on every Lua state:
 - Memory limit (e.g. 64 MB).
@@ -222,20 +227,21 @@ At run time the file is loaded again in a fresh state on the run's thread (§7.1
 - **What gets used:**
   - not pinned → newest commit on the branch
   - pinned → that commit
-  - Run Now can set a one-time commit
+  - Run Now can set a one-time job file version (commit)
 - **Change detection:** compare the commit hash and a SHA-256 of the file contents with the saved copy. If they're unchanged, use the saved `job.lua`.
-- **Fetch fails** (network, GitHub down): use the saved `job.lua` and write a warning at the top of the run log. If the job is pinned to a commit tideci doesn't have saved, the run fails.
+- **Fetch fails** (network, GitHub down): use the saved copy and write a warning at the top of the run log. Unpinned jobs use their current version; pinned jobs use the pinned version's row in `job_file_versions`. If that row doesn't exist, the run fails with a clear message.
 - Each fetched version is stored once in `job_file_versions` (only when the content changed). Every run points at the version it used, so the run page can show the file and a diff against the previous version.
 
 ---
 
 ## 6. Scheduling
 
-- Cron expressions, parsed with a crate that handles timezones and daylight saving.
+- Cron expressions, parsed with a crate that handles timezones and daylight saving. The chosen crate must pass fake-clock tests for spring-forward (run once, just after the gap) and fall-back (run once, first occurrence); swap the crate if it doesn't.
 - One global timezone (default UTC). The UI shows next run times in that zone.
 - The schedule editor previews the next 5 run times as you type.
 - **Missed runs** (tideci was down at a scheduled time): per-job "catch up" checkbox, off by default. When on, the job runs once on startup no matter how many times were missed.
-- **Overlap:** if a run of the job is already queued, a new trigger is folded into it. At most one queued run per job. If the job is running and nothing is queued, the trigger becomes the queued run.
+- **Overlap:** triggers are never folded. Every trigger creates its own run, and a job's runs execute one at a time in run order.
+- **Queue cap:** at most 10 queued runs per job from **scheduled** triggers (default; global in `tideci.toml`, overridable per job). A scheduled trigger over the cap is skipped and the skip is recorded and shown on the job page. Manual runs are always queued. Catch-up enqueues exactly one run.
 
 ---
 
@@ -279,10 +285,12 @@ At run time the file is loaded again in a fresh state on the run's thread (§7.1
 
 - `cmd(argv, opts?)`: `argv` is a list. The first item is the program, the rest are arguments. No shell. For shell features, write `cmd({ "sh", "-c", "..." })` explicitly.
 - `opts.ignore_failure` (default false).
-- Started with: working dir = the job's `workspace/`, env = the daemon's environment plus the job's UI env vars, stdin = null, its own process group.
-- **Output:** stdout and stderr are piped and read on two threads at the same time. Each line is masked (secret values replaced with `***`), written to the log file, and sent to the run's broadcast channel.
+- `opts.capture` (default false): when true, `cmd` also returns the captured stdout as `out`. Output is still written to the log, masked.
+- Started with: working dir = the job's `workspace/`, stdin = null, its own process group. Env is **scrubbed**, not inherited: `PATH`, `LANG`, `HOME` (the job's own folder), the job's UI env vars, and `GIT_SSH_COMMAND` (tideci's key and `known_hosts`, `StrictHostKeyChecking=yes`). A job's own env vars can override these.
+- **Output:** stdout and stderr are piped and read on two threads at the same time. Each line goes through the single `mask` function (secret values replaced with `***`), is written to the log file, and sent to the run's broadcast channel. Every outward path (log, SSE, ntfy payloads, `runs.error`, `fetch_warning`, `run_params`) uses the same function.
+- **Log cap:** after the per-run log size cap (default 50 MB) is hit, one "log truncated" line is written and further lines are dropped, but the pipes are still drained so the process never blocks.
 - **Waiting:** poll every 50ms. Check the deadline and the cancel flag. On either, kill the whole process group (SIGKILL), reap the process, and raise an error.
-- **Result:** a non-zero exit (or being killed by a signal) raises an error unless `ignore_failure` is set. Otherwise it returns `{ ok = bool, code = int|nil }`.
+- **Result:** a non-zero exit (or being killed by a signal) raises an error unless `ignore_failure` is set. Otherwise it returns `{ ok = bool, code = int|nil, out = string|nil }` (`out` only with `capture`).
 - `cmd` echoes `$ <argv>` to the log before running.
 
 ### 7.6 Timeout and cancel
@@ -294,12 +302,13 @@ At run time the file is loaded again in a fresh state on the run's thread (§7.1
 
 ### 7.7 Crash recovery and shutdown
 
-- **Startup:** any run still `running` becomes `interrupted`. `always` does **not** run for these. Queued runs stay queued.
+- **Startup:** any run still `running` becomes `interrupted` (it was killed by a crash). `always` cannot run for these; it is best-effort. Queued runs stay queued.
 - **Shutdown (SIGTERM):**
   1. Stop starting new runs.
-  2. Wait up to 30s for running jobs.
+  2. Cancel running jobs and let `always` run within a short grace period, up to 30s total.
   3. Kill the remaining process groups.
-  4. Mark those runs `interrupted`.
+  4. Mark runs that didn't finish as `interrupted`, with a note.
+- There are no per-step timeouts; the run deadline is the only one.
 
 ### 7.8 Workspace
 
@@ -318,7 +327,7 @@ At run time the file is loaded again in a fresh state on the run's thread (§7.1
   3. Send channel lines, skipping any with a line number already sent.
   4. When the run ends, send an end event and close.
 - A finished run's log is just read from the file.
-- **Retention:** runs older than the retention setting (default 30 days) are deleted along with their log files. A daily cleanup task does this.
+- **Retention:** runs older than the retention setting (default 30 days) are deleted along with their log files, but the last 10 runs per job are always kept. File versions that no remaining run references, and that aren't the job's current or pinned version, are pruned. A daily cleanup task does this.
 
 ---
 
@@ -328,8 +337,8 @@ At run time the file is loaded again in a fresh state on the run's thread (§7.1
 - v1 backend: **ntfy**, optional. Settings: server URL, topic, optional token (secret). If it's not configured, nothing is sent.
 - Configured once, globally.
 - Per-job "notify on failure" checkbox, on by default.
-- **Failure alert:** job path and name, run number, failed step, error message, the last ~10 log lines, and a link (needs the base URL).
-- **Recovery alert:** sent when a job passes and its previous finished run did not.
+- **Failure alert:** sent only for the **first failure of a streak**. Further consecutive failures stay quiet until a run passes. Contents: job path and name, run number, failed step, error message, the last ~10 log lines, and a link (needs the base URL).
+- There is no recovery alert.
 - Lua `notify()` sends custom messages through the same notifier.
 
 ---
@@ -341,31 +350,33 @@ Stack: axum + askama templates + htmx. SSE for live logs.
 ### 10.1 Auth
 
 - One user.
-- **First start:** tideci prints a one-time setup code to its log. The setup page requires that code, then creates the account and asks for the settings in §2.1.
+- **First start:** tideci prints a one-time setup code to its log. The setup page requires that code, then creates the account and asks for the settings in §2.1. The code is single-use, and `/setup` returns 404 once setup is complete.
+- Failed logins are throttled with an increasing delay per source IP (`X-Forwarded-For` is used only when trust proxy is on).
 - Passwords are hashed with argon2id.
 - Sessions use a random token in an `HttpOnly`, `SameSite=Lax` cookie (`Secure` when behind HTTPS), lasting 30 days. Only the token's hash is stored.
-- `tide reset-password`, run with `docker exec`, resets the password from the command line.
+- `tide reset-password`, run with `docker exec`, resets the password from the command line and deletes all existing sessions.
 
 ### 10.2 Pages
 
 - **Folder tree:** folders and jobs, with each job's last status and next run.
-- **Job page:** settings (repo, branch, file path, schedule, timeout, env, param overrides, catch-up, notify, pin), last good params, config errors, buttons for Run Now, Refresh, and wipe workspace.
-- **Run Now dialog:** final params, prefilled and editable for this run. Optional commit.
+- **Job page:** settings (repo, branch, file path, schedule, timeout, env, param overrides, catch-up, notify, pin, queue cap override), last good params, config errors, skipped scheduled triggers, workspace size, buttons for Run Now, Refresh, wipe workspace, and delete.
+- **Job and folder delete:** blocked while the job is running. A confirm dialog shows the run count. Queued runs are discarded, and DB rows and `jobs/<id>/` are removed. Non-empty folders can't be deleted.
+- **Run Now dialog:** final params, prefilled and editable for this run. Optional job file version.
 - **Run history:** per job, with number, status, trigger, commit, and duration.
 - **Run page:** step list with statuses, live or finished log, params used, a "view job file" link, and a diff against the previous version.
-- **Workspace browser:** read-only tree and text file viewer. Every requested path is resolved (including `..` and symlinks) and must stay inside the job's `workspace/`.
+- **Workspace browser:** read-only tree and text file viewer. Every requested path is resolved (including `..` and symlinks) and must stay inside the job's `workspace/`. Text files only, capped at 1 MiB; larger files show only their size, binary files show "binary file". Files are shown as written, with no secret masking.
 - **Settings:** base URL, timezone, max concurrent runs, retention, ntfy, SSH public key, known hosts, export/import.
 
 ---
 
 ## 11. Export / import
 
-- **Format:** TOML. Contains folders, jobs, settings, env vars, and param overrides. Your login is not included.
+- **Format:** TOML. Contains folders, jobs, settings, env vars, and param overrides. Your login, run history, logs, file versions, and workspaces are not included.
 - **Secrets:** env secrets, secret param overrides, and the ntfy token are encrypted with a passphrase you type at export, using the `age` crate (passphrase mode). Everything else stays readable.
 - **Import:**
   1. Ask for the passphrase.
   2. Show a preview of what will be added and what will be updated.
-  3. Merge: add new jobs and folders, update matching ones (matched by folder path + job name), leave everything else alone.
+  3. Merge: add new jobs and folders, fully overwrite matching ones (matched by folder path + job name, shown in the preview), leave everything else alone.
 
 ---
 
@@ -391,7 +402,7 @@ Uses sqlx, WAL mode, and numbered migration files.
 **settings**
 | column | type | notes |
 |---|---|---|
-| key | text pk | e.g. `base_url`, `timezone`, `max_concurrent`, `retention_days`, `ntfy_url`, `ntfy_topic`, `ntfy_token`, `setup_complete` |
+| key | text pk | e.g. `base_url`, `timezone`, `max_concurrent`, `retention_days`, `ntfy_url`, `ntfy_topic`, `ntfy_token`, `max_log_mb`, `setup_complete` |
 | value | text | |
 | is_secret | bool | |
 
@@ -423,6 +434,7 @@ Uses sqlx, WAL mode, and numbered migration files.
 | timeout_secs | integer | default 1800 |
 | catch_up | bool | default false |
 | notify_on_failure | bool | default true |
+| queue_cap | integer null | null = global default (10) |
 | pinned_commit | text null | |
 | current_version_id | integer fk null | last good job file version |
 | last_config_error | text null | |
@@ -548,14 +560,14 @@ static/              htmx, css
 Each milestone ends with something you can run.
 
 1. **Local runner.** `tide run job.lua` loads, validates, and runs a file in the current folder, printing logs to the terminal. Covers `loader`, `template`, `params` (file defaults only), `cmd`, `log`, `required`, and the sandbox.
-2. **Solid execution.** Pipes with two reader threads, masking, process groups, the deadline, the cancel flag, the instruction hook, and `always` with the grace period.
+2. **Solid execution.** Pipes with two reader threads, masking, `cmd` capture mode, process groups, the deadline, the cancel flag, the instruction hook, and `always` with the grace period.
 3. **Database and jobs.** Migrations, folders, jobs, env, overrides. A dev-only way to create jobs.
 4. **Git.** Key generation, known_hosts, partial clone, fetch on run, versions, pinning, fetch-fail fallback.
 5. **Dispatcher.** Queue in the database, concurrency limit, run lifecycle, statuses, crash recovery, shutdown.
 6. **Web basics.** Setup code, login, folder tree, job page, Run Now, run history.
 7. **Live logs.** Broadcast registry and SSE.
 8. **Scheduler.** Cron, timezone, next run preview, catch-up, overlap folding.
-9. **Notifications.** Notifier trait, ntfy, failure and recovery alerts.
+9. **Notifications.** Notifier trait, ntfy, first-failure-of-streak alerts.
 10. **Run details.** Steps view, job file viewer and diff, workspace browser.
 11. **Export/import.**
 12. **Packaging.** Docker image, example `FROM` image, nginx example config, retention cleanup.
@@ -564,6 +576,7 @@ Each milestone ends with something you can run.
 
 ## 15. Risks and things to watch
 
+- **Jobs are trusted code.** v1 assumes every job file is yours. The Lua sandbox and the scrubbed environment are guard rails, not a security boundary: `cmd` runs arbitrary processes as the tideci user, which can read the database and the SSH key (both are mode 0600, but the same user owns them). There is no uid separation in v1.
 - **The SSH key reads every repo on your account.** If the server is compromised, so is your code.
 - **Docker socket mount = root on the host.** Only enable it knowingly.
 - **Secrets are stored in plain text in SQLite.** Protect the data folder. Exports are encrypted; the live database is not.
@@ -581,5 +594,4 @@ Each milestone ends with something you can run.
 - Typed params (numbers, booleans).
 - Folder-level settings.
 - More notifiers (Discord, email).
-- Returning command output to Lua (`cmd` capture mode).
 - Per-job containers.

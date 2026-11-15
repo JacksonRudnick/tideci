@@ -1,6 +1,6 @@
 # tideci — Roadmap
 
-Each milestone ends with something you can run and test. Don't start the next one until the "done when" list passes. Section numbers (§) refer to DESIGN.md.
+Each milestone ends with something you can run and test. Don't start the next one until the "done when" list passes. Section numbers (§) refer to design.md, which is the source of truth for behavior.
 
 Size: **S** = an evening or two, **M** = about a week of evenings, **L** = more than that.
 
@@ -36,7 +36,8 @@ Goal: a job file runs correctly from the command line. Everything later builds o
 - [ ] Fresh Lua state per run, with `ctx` built from file defaults
 - [ ] Command-list steps: fill placeholders, run without a shell
 - [ ] Function steps: call with `ctx`
-- [ ] `cmd`, `log`, `notify` (stub that just logs) as globals, erroring during load
+- [ ] `cmd` (with `opts.capture`), `log`, `notify` (stub that just logs) as globals, erroring during load
+- [ ] `ctx.job` (not `ctx.task`)
 - [ ] Run-level info stored as Lua app data (§7.5)
 - [ ] First failed step stops the run. `always` runs at the end with `ctx.status` and `ctx.failed_step`
 - [ ] `tide run <file>` runs in the current folder, logs to the terminal
@@ -46,7 +47,9 @@ Goal: a job file runs correctly from the command line. Everything later builds o
 
 ### M3 — Solid process handling (M)
 - [ ] Pipes for stdout and stderr, read on two threads at the same time
-- [ ] Line handling: number and timestamp each line, mask secrets
+- [ ] Line handling: number and timestamp each line, one shared `mask` function for every outward path
+- [ ] Scrubbed child environment (`PATH`, `LANG`, per-job `HOME`, job env, `GIT_SSH_COMMAND`)
+- [ ] Per-run log size cap that keeps draining the pipes
 - [ ] Each child in its own process group
 - [ ] Deadline and cancel flag, checked in the `cmd` wait loop
 - [ ] Lua instruction hook checking the deadline and cancel flag (§4.6)
@@ -70,7 +73,7 @@ Goal: a job file runs correctly from the command line. Everything later builds o
 Goal: tideci runs as a service, stores jobs and runs, and fetches job files from git. Still no web UI; use a small dev CLI to create jobs.
 
 ### M4 — Database (M)
-- [ ] sqlx with SQLite, WAL mode, `migrations/` at the repo root
+- [ ] sqlx with SQLite, WAL mode, migrations in `src/db/migrations/`
 - [ ] Tables from §12
 - [ ] Query modules per table group
 - [ ] `cargo sqlx prepare` and commit `.sqlx/`. Add a CI check that it's up to date
@@ -84,7 +87,7 @@ Goal: tideci runs as a service, stores jobs and runs, and fetches job files from
 - [ ] `known_hosts` with GitHub's published keys built in, strict checking
 - [ ] Partial clone with sparse checkout into `.gitcache/` (§5.2)
 - [ ] Fetch newest or pinned commit, compare commit and content hash, save new versions
-- [ ] Fetch failure: fall back to the saved copy with a warning, fail if pinned and missing
+- [ ] Fetch failure: fall back to the saved copy with a warning (pinned jobs use the pinned version's row in `job_file_versions`), fail if that row is missing
 - [ ] Record the version on each run
 
 **Done when:** a job pointed at a real private repo fetches only its Lua file, editing and pushing the file creates a new version, and unplugging the network falls back correctly.
@@ -96,11 +99,12 @@ Goal: tideci runs as a service, stores jobs and runs, and fetches job files from
 - [ ] Run rows and the full lifecycle (§7.4): fetch → load → params → steps → always → status
 - [ ] Per-job run numbers
 - [ ] Each run on its own blocking thread, talking over channels
-- [ ] Queue in the database: at most one queued per job, oldest first, concurrency limit
+- [ ] Queue in the database: every trigger is its own run, oldest first, one running per job, concurrency limit. No folding
+- [ ] Scheduled-trigger queue cap per job (default 10, `tideci.toml`, per-job override)
 - [ ] Logs written to `jobs/<id>/runs/<n>.log`
 - [ ] Params merge with saved overrides (§4.2), required check, saved per run
 - [ ] Startup recovery: `running` → `interrupted`
-- [ ] Shutdown: stop new runs, wait 30s, kill, mark interrupted
+- [ ] Shutdown: stop new runs, cancel running jobs and run `always` within the grace period (30s total), kill, mark interrupted
 - [ ] Dev CLI: `tide dev run <job>`, `tide dev cancel <run>`
 
 **Done when:** 5 jobs queued at once with a limit of 2 run correctly, killing the daemon mid-run leaves `interrupted` runs after restart, and `docker stop`-style shutdown works.
@@ -115,17 +119,18 @@ Goal: you can do everything from the browser.
 - [ ] axum app, askama templates, htmx vendored, static files embedded
 - [ ] Setup code printed on first start, setup page (account + §2.1 settings)
 - [ ] argon2id passwords, session cookies with hashed tokens
-- [ ] `tide reset-password`
-- [ ] Login and logout. Every other page requires a login
+- [ ] `tide reset-password` (also deletes all sessions)
+- [ ] Login and logout, with per-IP failed-login throttling. Every other page requires a login
+- [ ] Setup code is single-use, and `/setup` returns 404 once setup is complete
 
 **Done when:** a fresh data folder walks you through setup, the setup page refuses a wrong code, and a reset password works.
 
 ### M8 — Jobs and runs in the browser (L)
 - [ ] Folder tree with last status
-- [ ] Create, rename, and move folders and jobs
+- [ ] Create, rename, move, and delete folders and jobs (delete blocked while running, non-empty folders refused)
 - [ ] Job page: all settings, env and param overrides with secret toggles, orphaned overrides, config errors
 - [ ] Refresh button (fetch + validate without running)
-- [ ] Run Now dialog with editable params and optional commit
+- [ ] Run Now dialog with editable params and optional job file version
 - [ ] Run history and run page (static log for now)
 - [ ] Cancel button
 
@@ -149,18 +154,18 @@ Goal: jobs run on their own and tell you when something breaks. **After this pha
 - [ ] Cron parsing with a timezone-aware crate
 - [ ] Global timezone setting
 - [ ] Next 5 run times shown in the editor and on the job page
-- [ ] Enqueue on schedule, folding into an existing queued run
+- [ ] Enqueue on schedule up to the per-job queue cap, recording skipped triggers on the job page
 - [ ] Catch-up on startup for jobs with it turned on
 
 **Done when:** an every-minute job runs every minute, and a daylight saving change doesn't double-run or skip anything unexpected. Test this by faking the clock, not by waiting until March.
 
 ### M11 — Notifications (S)
 - [ ] `Notifier` trait, ntfy backend, settings page
-- [ ] Notify-on-failure checkbox, failure alert content (§9), recovery alert
+- [ ] Notify-on-failure checkbox, failure alert content (§9), sent only on the first failure of a streak (no recovery alert)
 - [ ] Real `notify()` in Lua
 - [ ] "Send test notification" button
 
-**Done when:** a failing job pings your phone with a working link, and fixing it sends a recovery alert.
+**Done when:** a failing job pings your phone once with a working link, and further failures stay quiet until it passes.
 
 ### M12 — Move real jobs over (S)
 - [ ] Game of Life README job on tideci, cron job removed
@@ -175,7 +180,7 @@ Goal: jobs run on their own and tell you when something breaks. **After this pha
 - [ ] Step list with status and timing on the run page
 - [ ] "View job file" for the version used, diff against the previous version
 - [ ] Workspace browser: read-only, path checks (§10.2), wipe button
-- [ ] Retention cleanup task
+- [ ] Retention cleanup task (age or last 10 runs per job, prune unreferenced file versions)
 
 **Done when:** a path like `../../etc/passwd` in the workspace browser is refused (write a test for it).
 
@@ -186,7 +191,7 @@ Goal: jobs run on their own and tell you when something breaks. **After this pha
 **Done when:** export, wipe the data folder, set up fresh, import, and every job and secret comes back.
 
 ### M15 — Packaging (S)
-- [ ] Multi-stage Dockerfile: compile in a Rust image, copy the binary + `git` + `ssh` into a slim runtime image
+- [ ] Multi-stage Dockerfile: compile in a Rust image, copy the binary + `git` + `ssh` into a Debian slim runtime image, built for linux/amd64 and linux/arm64
 - [ ] Non-root user with configurable user/group IDs
 - [ ] `Dockerfile.custom.example`, `compose.example.yml` (with stop timeout), `nginx.example.conf`
 - [ ] README quick start, screenshots
