@@ -11,7 +11,7 @@ use std::thread;
 use std::time::Instant;
 
 use crate::poll::{DRAIN, Polled, poll};
-use crate::protocol::{FromJob, Stop, emit, line};
+use crate::protocol::{CommandEnv, FromJob, Stop, emit, line};
 use crate::stop::{self, SharedStop};
 
 /// The process group of the command running now, or 0 when none is.
@@ -40,18 +40,18 @@ pub fn kill_command_group() {
     kill_group(COMMAND_GROUP.load(Ordering::SeqCst));
 }
 
-/// The only environment a child gets: `home` is its fresh, per-run `HOME`.
-// shortcut: no job env vars and no GIT_SSH_COMMAND; job env vars come with the job model and UI
-// (M4, M8), GIT_SSH_COMMAND with git (M5). HOME is the job's own folder from M4 on.
-fn scrubbed_env(home: &str) -> Vec<(&'static str, OsString)> {
-    let mut env = Vec::new();
+/// The environment a child gets: the scrubbed base, then the caller's variables.
+// shortcut: no GIT_SSH_COMMAND yet, it comes with git (M5).
+fn scrubbed_env(env: &CommandEnv) -> Vec<(String, OsString)> {
+    let mut vars = Vec::new();
     for key in ["PATH", "LANG"] {
         if let Some(value) = std::env::var_os(key) {
-            env.push((key, value));
+            vars.push((key.to_string(), value));
         }
     }
-    env.push(("HOME", home.into()));
-    env
+    vars.push(("HOME".to_string(), env.home.clone().into()));
+    vars.extend(env.vars.iter().map(|(k, v)| (k.clone(), v.clone().into())));
+    vars
 }
 
 /// An argument as the log shows it: bare if it is made of safe characters, else in POSIX single
@@ -104,13 +104,19 @@ pub struct Ran {
 /// request, the child's whole process group is killed and the stop is recorded.
 // shortcut: a command that reads /dev/tty (sudo, ssh passphrase) is stopped as a background
 // group, and the daemon has no terminal, so this only affects `tide run` in a terminal.
-pub fn exec(shared: &SharedStop, home: &str, argv: &[String], capture: bool) -> io::Result<Ran> {
+pub fn exec(
+    shared: &SharedStop,
+    env: &CommandEnv,
+    argv: &[String],
+    capture: bool,
+) -> io::Result<Ran> {
     let echo: Vec<String> = argv.iter().map(|arg| quote(arg)).collect();
     line(format!("$ {}", echo.join(" ")));
     let mut child = Command::new(&argv[0])
         .args(&argv[1..])
         .env_clear()
-        .envs(scrubbed_env(home))
+        .envs(scrubbed_env(env))
+        .current_dir(&env.workdir)
         // The child leads its own group, so killing the group also takes its background children.
         .process_group(0)
         .stdin(Stdio::null())

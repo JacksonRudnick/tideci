@@ -1,27 +1,24 @@
-//! `tide run` side of a run. The Lua runs in a job process (`tide exec-job`) in its own process
+//! The supervisor side of a run. The Lua runs in a job process (`tide exec-job`) in its own process
 //! group, so a stop can always end it, even a loop that catches its own errors. This side owns
-//! the log: numbering, timestamps, secret masking and the size cap.
+//! the log: numbering, timestamps, secret masking and the size cap. The caller picks the log's
+//! destination, the commands' folders and env, and how the run is cancelled.
 
-use std::collections::BTreeMap;
-use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::loader::JobFile;
 use crate::mask::mask;
 use crate::poll::{DRAIN, Polled, poll};
 use crate::process::kill_group;
-use crate::protocol::{FromJob, Outcome, Stop, ToJob};
+use crate::protocol::{FromJob, JobStart, Outcome, StepEvent, Stop, ToJob};
 use crate::runner::ALWAYS_GRACE;
+use crate::stop::Cancel;
 
-/// Largest run log written to the terminal before it is cut off.
+/// Largest run log written before it is cut off.
 const LOG_CAP: usize = 50 * 1024 * 1024;
 
 /// After a stop, how long the steps have to wind down before the job process is killed.
@@ -30,69 +27,40 @@ const STEP_GRACE: Duration = Duration::from_secs(5);
 /// Extra time past `always`'s own grace, before the job process is killed as a last resort.
 const KILL_SLACK: Duration = Duration::from_secs(5);
 
-/// Set by Ctrl+C or SIGTERM.
-static CANCEL: AtomicBool = AtomicBool::new(false);
-
-/// Set by a second Ctrl+C or SIGTERM: kill the run now, for a job that ignores stops.
-static FORCE_STOP: AtomicBool = AtomicBool::new(false);
-
-extern "C" fn on_interrupt(_signal: libc::c_int) {
-    if CANCEL.swap(true, Ordering::SeqCst) {
-        FORCE_STOP.store(true, Ordering::SeqCst);
-    }
+/// Everything a run needs from its caller.
+pub struct RunConfig {
+    pub start: JobStart,
+    /// Values masked in every line of the log.
+    pub secrets: Vec<String>,
+    pub timeout: Duration,
+    pub cancel: Arc<Cancel>,
+    pub log: Box<dyn Write + Send>,
+    pub on_step: Box<dyn FnMut(StepEvent) + Send>,
 }
 
-/// Makes Ctrl+C and SIGTERM cancel the run instead of killing `tide` at once.
-pub fn install_cancel_handler() {
-    // SAFETY: the handler only touches atomics, which is async-signal-safe.
-    unsafe {
-        let handler = on_interrupt as *const () as libc::sighandler_t;
-        libc::signal(libc::SIGINT, handler);
-        libc::signal(libc::SIGTERM, handler);
-    }
-}
-
-/// A fresh, empty `HOME` for the run's commands, readable only by this user.
-fn make_home() -> io::Result<PathBuf> {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let home = std::env::temp_dir().join(format!("tide-home-{}-{nanos}", std::process::id()));
-    fs::DirBuilder::new().mode(0o700).create(&home)?;
-    Ok(home)
-}
-
-/// Runs a job with the given final params, stopping it at `timeout` or on Ctrl+C. The commands'
-/// `HOME` is removed when the run ends, however it ends.
-pub fn run(
-    file: &JobFile,
-    params: &BTreeMap<String, String>,
-    secrets: &[String],
-    timeout: Duration,
-) -> Outcome {
-    let mut printer = Printer::new(secrets);
-    let outcome = match make_home() {
-        Ok(home) => {
-            let outcome = supervise(file, params, &home, &mut printer, timeout);
-            let _ = fs::remove_dir_all(&home);
-            outcome
-        }
-        Err(e) => {
-            printer.print_past_cap(&format!("cannot create the run's home folder: {e}"));
-            Outcome::Failed
-        }
-    };
+/// Runs a job, stopping it at `timeout` or when `cancel` is requested. Ends with the status line.
+pub fn run(config: RunConfig) -> Outcome {
+    let RunConfig {
+        start,
+        secrets,
+        timeout,
+        cancel,
+        log,
+        mut on_step,
+    } = config;
+    let mut printer = Printer::new(log, &secrets);
+    let outcome = supervise(start, &mut printer, timeout, &cancel, &mut *on_step);
     printer.status(&outcome);
     outcome
 }
 
 /// Starts the job process and follows it to the end, killing it if it will not stop.
 fn supervise(
-    file: &JobFile,
-    params: &BTreeMap<String, String>,
-    home: &Path,
+    start: JobStart,
     printer: &mut Printer,
     timeout: Duration,
+    cancel: &Cancel,
+    on_step: &mut dyn FnMut(StepEvent),
 ) -> Outcome {
     let mut child = match spawn_job() {
         Ok(child) => child,
@@ -103,14 +71,7 @@ fn supervise(
     };
     let mut stdin = child.stdin.take().expect("job stdin is piped");
     let stdout = child.stdout.take().expect("job stdout is piped");
-    send(
-        &mut stdin,
-        &ToJob::Run {
-            file: file.clone(),
-            params: params.clone(),
-            home: home.display().to_string(),
-        },
-    );
+    send(&mut stdin, &ToJob::Run(Box::new(start)));
 
     let (tx, rx) = mpsc::sync_channel(1024);
     if let Some(stderr) = child.stderr.take() {
@@ -142,7 +103,7 @@ fn supervise(
         if stop.is_none() {
             let reason = if Instant::now() >= deadline {
                 Some(Stop::TimedOut)
-            } else if CANCEL.load(Ordering::SeqCst) {
+            } else if cancel.requested() {
                 Some(Stop::Cancelled)
             } else {
                 None
@@ -159,7 +120,7 @@ fn supervise(
             (None, Some((_, at))) => Some(at + STEP_GRACE),
             (None, None) => None,
         };
-        let forced = FORCE_STOP.load(Ordering::SeqCst);
+        let forced = cancel.forced();
         if forced || kill_at.is_some_and(|at| Instant::now() >= at) {
             state.forced = forced;
             kill_run(&child, &state.groups);
@@ -173,7 +134,7 @@ fn supervise(
             let until = Instant::now() + DRAIN;
             while Instant::now() < until {
                 match poll(&rx) {
-                    Polled::Item(event) => state.handle(event, printer),
+                    Polled::Item(event) => state.handle(event, printer, on_step),
                     Polled::Idle => {}
                     Polled::Closed => break,
                 }
@@ -181,7 +142,7 @@ fn supervise(
             break;
         }
         match poll(&rx) {
-            Polled::Item(event) => state.handle(event, printer),
+            Polled::Item(event) => state.handle(event, printer, on_step),
             Polled::Idle => {}
             Polled::Closed => break,
         }
@@ -212,12 +173,19 @@ struct JobState {
 }
 
 impl JobState {
-    fn handle(&mut self, event: FromJob, printer: &mut Printer) {
+    fn handle(
+        &mut self,
+        event: FromJob,
+        printer: &mut Printer,
+        on_step: &mut dyn FnMut(StepEvent),
+    ) {
         match event {
             FromJob::Line { text } => printer.line(&text),
             FromJob::Force { text } => printer.print_past_cap(&text),
             FromJob::GroupStarted { group } => self.groups.push(group),
             FromJob::GroupEnded { group } => self.groups.retain(|g| *g != group),
+            FromJob::StepStarted { name } => on_step(StepEvent::Started(name)),
+            FromJob::StepEnded { name, outcome } => on_step(StepEvent::Ended { name, outcome }),
             FromJob::StepsDone => self.steps_done = Some(Instant::now()),
             FromJob::Status { outcome } => self.status = Some(outcome),
         }
@@ -252,9 +220,10 @@ fn send(stdin: &mut ChildStdin, message: &ToJob) {
     }
 }
 
-/// Numbers, timestamps and masks each line of the run log, printing it to the terminal. Every
+/// Numbers, timestamps and masks each line of the run log, writing it to the caller's sink. Every
 /// line leaves the run through here, so masking and the size cap apply everywhere.
 struct Printer {
+    out: Box<dyn Write + Send>,
     lines: usize,
     bytes: usize,
     truncated: bool,
@@ -262,8 +231,9 @@ struct Printer {
 }
 
 impl Printer {
-    fn new(secrets: &[String]) -> Self {
+    fn new(out: Box<dyn Write + Send>, secrets: &[String]) -> Self {
         Printer {
+            out,
             lines: 0,
             bytes: 0,
             truncated: false,
@@ -280,28 +250,34 @@ impl Printer {
         if self.bytes + line.len() + 1 > LOG_CAP {
             self.truncated = true;
             let marker = self.format("log truncated: the run log reached its size cap");
-            println!("{marker}");
+            self.write(&marker);
             return;
         }
         self.bytes += line.len() + 1;
-        println!("{line}");
+        self.write(&line);
     }
 
     /// Writes a line even past the cap, so failures keep their cause after the cap is reached.
     fn print_past_cap(&mut self, text: &str) {
         let line = self.format(text);
-        println!("{line}");
+        self.write(&line);
     }
 
     /// Writes the final status, unmasked: fixed text that never carries a secret.
     fn status(&mut self, outcome: &Outcome) {
         self.lines += 1;
-        println!("{:04} {} status: {}", self.lines, now(), outcome);
+        let line = format!("{:04} {} status: {}", self.lines, now(), outcome);
+        self.write(&line);
     }
 
     fn format(&mut self, text: &str) -> String {
         self.lines += 1;
         format!("{:04} {} {}", self.lines, now(), mask(text, &self.secrets))
+    }
+
+    fn write(&mut self, line: &str) {
+        let _ = writeln!(self.out, "{line}");
+        let _ = self.out.flush();
     }
 }
 

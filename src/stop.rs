@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
@@ -9,6 +10,30 @@ use crate::protocol::Stop;
 
 /// The stop the supervisor asked for, if any.
 static REQUESTED: Mutex<Option<Stop>> = Mutex::new(None);
+
+/// The cancel signal of one run. The first request stops the run; a second one kills its job
+/// process at once. The supervisor reads it; whoever receives Ctrl+C or a cancel request sets it.
+#[derive(Default)]
+pub struct Cancel {
+    requested: AtomicBool,
+    forced: AtomicBool,
+}
+
+impl Cancel {
+    pub fn request(&self) {
+        if self.requested.swap(true, Ordering::SeqCst) {
+            self.forced.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub fn requested(&self) -> bool {
+        self.requested.load(Ordering::SeqCst)
+    }
+
+    pub fn forced(&self) -> bool {
+        self.forced.load(Ordering::SeqCst)
+    }
+}
 
 pub fn request_stop(stop: Stop) {
     *REQUESTED.lock().unwrap_or_else(PoisonError::into_inner) = Some(stop);

@@ -5,11 +5,11 @@ use std::rc::Rc;
 use mlua::{Lua, MultiValue, Table, Value};
 
 use crate::process::exec;
-use crate::protocol::line;
+use crate::protocol::{CommandEnv, line};
 use crate::stop::{self, SharedStop, raise};
 
 /// `cmd`, `log` and `notify` for a step. The runner's versions replace the load-time stubs.
-pub fn install_globals(lua: &Lua, shared: &SharedStop, home: &str) -> mlua::Result<()> {
+pub fn install_globals(lua: &Lua, shared: &SharedStop, env: &CommandEnv) -> mlua::Result<()> {
     let globals = lua.globals();
 
     globals.set(
@@ -33,7 +33,7 @@ pub fn install_globals(lua: &Lua, shared: &SharedStop, home: &str) -> mlua::Resu
     )?;
 
     let shared = Rc::clone(shared);
-    let home = home.to_string();
+    let env = env.clone();
     globals.set(
         "cmd",
         lua.create_function(move |lua, (argv, opts): (Table, Option<Table>)| {
@@ -63,7 +63,7 @@ pub fn install_globals(lua: &Lua, shared: &SharedStop, home: &str) -> mlua::Resu
             if let Some(stop) = stop::check(&shared) {
                 return Err(raise(stop, "cmd"));
             }
-            let ran = exec(&shared, &home, &argv, capture)
+            let ran = exec(&shared, &env, &argv, capture)
                 .map_err(|e| mlua::Error::RuntimeError(format!("cannot run `{}`: {e}", argv[0])))?;
             if let Some(stop) = ran.stop {
                 return Err(raise(stop, "cmd"));

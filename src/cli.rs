@@ -1,13 +1,66 @@
+use std::fs;
+use std::io;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 use std::process::exit;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 
 use crate::loader::{self, JobFile};
 use crate::params::merge_params;
-use crate::protocol::Outcome;
+use crate::protocol::{CommandEnv, JobStart, Outcome, RunContext};
 use crate::runner;
-use crate::supervisor;
+use crate::stop::Cancel;
+use crate::supervisor::{self, RunConfig};
+
+/// The run `tide run` is executing, so Ctrl+C and SIGTERM can reach it.
+static ACTIVE: OnceLock<Arc<Cancel>> = OnceLock::new();
+
+extern "C" fn on_interrupt(_signal: libc::c_int) {
+    if let Some(cancel) = ACTIVE.get() {
+        cancel.request();
+    }
+}
+
+/// Makes Ctrl+C and SIGTERM cancel the run instead of killing `tide` at once.
+fn install_cancel_handler(cancel: Arc<Cancel>) {
+    let _ = ACTIVE.set(cancel);
+    // SAFETY: the handler only reads a OnceLock and sets atomics, which is async-signal-safe.
+    unsafe {
+        let handler = on_interrupt as *const () as libc::sighandler_t;
+        libc::signal(libc::SIGINT, handler);
+        libc::signal(libc::SIGTERM, handler);
+    }
+}
+
+/// A fresh, empty `HOME` for the run's commands, readable only by this user.
+fn make_home() -> io::Result<PathBuf> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let home = std::env::temp_dir().join(format!("tide-home-{}-{nanos}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&home)?;
+    Ok(home)
+}
+
+/// The `ctx` of a run started from a file on the command line.
+// shortcut: run_id and run_number are fixed and git is empty for `tide run`; the daemon fills
+// them in from the database.
+fn local_context(path: &str) -> RunContext {
+    let name = std::path::Path::new(path)
+        .file_stem()
+        .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+    RunContext {
+        job_name: name,
+        job_path: path.to_string(),
+        schedule: None,
+        git: None,
+        run_id: "local".into(),
+        run_number: 1,
+    }
+}
 
 /// Exit code for a job file that cannot be loaded or started. It matches `Outcome::ConfigError`.
 const CONFIG_ERROR: i32 = 2;
@@ -68,7 +121,8 @@ pub fn run() {
             secret_params,
             timeout,
         } => {
-            supervisor::install_cancel_handler();
+            let cancel = Arc::new(Cancel::default());
+            install_cancel_handler(Arc::clone(&cancel));
             let path = file.display().to_string();
             let source = std::fs::read_to_string(&file)
                 .unwrap_or_else(|e| fail(CONFIG_ERROR, format!("{path}: {e}")));
@@ -93,8 +147,31 @@ pub fn run() {
                 )
             });
             let secret_values: Vec<String> = secrets.into_iter().map(|(_, value)| value).collect();
-            let timeout = std::time::Duration::from_secs(u64::from(timeout));
-            match exit_code(supervisor::run(&file, &values, &secret_values, timeout)) {
+            let timeout = Duration::from_secs(u64::from(timeout));
+            let home = make_home()
+                .unwrap_or_else(|e| fail(1, format!("cannot create the run's home folder: {e}")));
+            let workdir = std::env::current_dir()
+                .unwrap_or_else(|e| fail(1, format!("cannot find the current folder: {e}")));
+            let start = JobStart {
+                file: file.clone(),
+                params: values,
+                env: CommandEnv {
+                    home: home.display().to_string(),
+                    workdir: workdir.display().to_string(),
+                    vars: Vec::new(),
+                },
+                ctx: local_context(path),
+            };
+            let outcome = supervisor::run(RunConfig {
+                start,
+                secrets: secret_values,
+                timeout,
+                cancel,
+                log: Box::new(io::stdout()),
+                on_step: Box::new(|_| {}),
+            });
+            let _ = fs::remove_dir_all(&home);
+            match exit_code(outcome) {
                 0 => {}
                 code => exit(code),
             }
