@@ -14,6 +14,17 @@ use crate::loader::{self, Job, Run, fill};
 pub enum Outcome {
     Passed,
     Failed,
+    ConfigError,
+}
+
+impl Outcome {
+    fn name(&self) -> &'static str {
+        match self {
+            Outcome::Passed => "passed",
+            Outcome::Failed => "failed",
+            Outcome::ConfigError => "config_error",
+        }
+    }
 }
 
 /// File defaults, then `--param` overrides (last one wins). Lists every required param left unset.
@@ -169,13 +180,16 @@ fn install_globals(lua: &Lua, log: &SharedLog) -> mlua::Result<()> {
     Ok(())
 }
 
-/// A fresh Lua state with the globals installed, the job file loaded again (§4.7, §7.4), and
-/// the function of each step (`None` for command steps), in step order.
-fn load_steps(
-    path: &str,
-    source: &str,
-    log: &SharedLog,
-) -> mlua::Result<(Lua, Vec<Option<Function>>)> {
+/// The Lua state of a run, with the function of each step (`None` for command steps) in step
+/// order, and the `always` function if there is one.
+struct Loaded {
+    lua: Lua,
+    functions: Vec<Option<Function>>,
+    always: Option<Function>,
+}
+
+/// A fresh Lua state with the globals installed, the job file loaded again (§4.7, §7.4).
+fn load_steps(path: &str, source: &str, log: &SharedLog) -> mlua::Result<Loaded> {
     let lua = loader::sandbox()?;
     let root: Table = lua.load(source).set_name(format!("@{path}")).eval()?;
     // Installed after the file runs, so top-level code never reaches the real commands.
@@ -187,7 +201,15 @@ fn load_steps(
             _ => None,
         });
     }
-    Ok((lua, functions))
+    let always = match root.get::<Value>("always")? {
+        Value::Function(f) => Some(f),
+        _ => None,
+    };
+    Ok(Loaded {
+        lua,
+        functions,
+        always,
+    })
 }
 
 /// The `ctx` passed to a function step. Phase 1 has no git, runs or UI, so those are placeholders.
@@ -211,27 +233,29 @@ fn make_ctx(lua: &Lua, job_name: &str, params: &BTreeMap<String, String>) -> mlu
     Ok(ctx)
 }
 
-/// Runs the steps in order and stops at the first failure. `always` is not run yet.
+/// Runs the steps in order, stopping at the first failure, then `always` whatever happened.
 pub fn run(path: &str, source: &str, job: &Job, params: &BTreeMap<String, String>) -> Outcome {
     let log: SharedLog = Rc::default();
     let job_name = Path::new(path)
         .file_stem()
         .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
-    let (lua, functions) = match load_steps(path, source, &log) {
+    let loaded = match load_steps(path, source, &log) {
         Ok(loaded) => loaded,
         Err(e) => {
             log.borrow_mut()
                 .line(&format!("cannot start run: {}", loader::lua_err(e)));
-            return Outcome::Failed;
+            return finish(&log, Outcome::ConfigError);
         }
     };
-
-    if functions.len() != job.steps.len() {
+    if loaded.functions.len() != job.steps.len() {
         log.borrow_mut()
             .line("cannot start run: the job file no longer matches its check");
-        return Outcome::Failed;
+        return finish(&log, Outcome::ConfigError);
     }
-    for (step, function) in job.steps.iter().zip(&functions) {
+
+    let mut outcome = Outcome::Passed;
+    let mut failed_step = None;
+    for (step, function) in job.steps.iter().zip(&loaded.functions) {
         let result = match (&step.run, function) {
             (Run::Command(args), _) => {
                 match args
@@ -248,7 +272,7 @@ pub fn run(path: &str, source: &str, job: &Job, params: &BTreeMap<String, String
                     None => Err("a placeholder has no value".into()),
                 }
             }
-            (Run::Function, Some(f)) => make_ctx(&lua, &job_name, params)
+            (Run::Function, Some(f)) => make_ctx(&loaded.lua, &job_name, params)
                 .and_then(|ctx| f.call::<()>(ctx))
                 .map_err(loader::lua_err),
             (Run::Function, None) => Err("the step has no function".into()),
@@ -256,10 +280,37 @@ pub fn run(path: &str, source: &str, job: &Job, params: &BTreeMap<String, String
         if let Err(message) = result {
             log.borrow_mut()
                 .line(&format!("step `{}` failed: {message}", step.name));
-            return Outcome::Failed;
+            outcome = Outcome::Failed;
+            failed_step = Some(step.name.clone());
+            break;
         }
     }
-    Outcome::Passed
+
+    if let Some(always) = &loaded.always {
+        let status = outcome.name();
+        let result = make_ctx(&loaded.lua, &job_name, params)
+            .and_then(|ctx| {
+                ctx.set("status", status)?;
+                ctx.set("failed_step", failed_step.clone())?;
+                always.call::<()>(ctx)
+            })
+            .map_err(loader::lua_err);
+        if let Err(message) = result {
+            log.borrow_mut().line(&format!("always failed: {message}"));
+            // A broken `always` never hides a step failure, but it fails a run that passed.
+            if outcome == Outcome::Passed {
+                outcome = Outcome::Failed;
+            }
+        }
+    }
+    finish(&log, outcome)
+}
+
+/// Logs the final status, which the CLI turns into the exit code.
+fn finish(log: &SharedLog, outcome: Outcome) -> Outcome {
+    log.borrow_mut()
+        .line(&format!("status: {}", outcome.name()));
+    outcome
 }
 
 #[cfg(test)]

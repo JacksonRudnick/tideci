@@ -179,7 +179,11 @@ fn stderr(out: &Output) -> String {
 fn run_passes_and_exits_zero() {
     let out = tide(&["run", "examples/jobs/hello.lua"]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
-    assert!(stdout(&out).ends_with(" hello\n"), "{}", stdout(&out));
+    let log = stdout(&out);
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines.len(), 3, "{log}");
+    assert!(lines[1].ends_with(" hello"), "{log}");
+    assert!(lines[2].ends_with(" status: passed"), "{log}");
 }
 
 #[test]
@@ -346,4 +350,42 @@ fn a_nil_in_cmd_argv_is_an_error_not_a_shorter_command() {
     let log = stdout(&out);
     assert!(log.contains("step `work` failed"), "{log}");
     assert!(!log.contains("$ echo\n"), "{log}");
+}
+
+#[test]
+fn always_runs_after_a_passing_run_with_status_passed() {
+    let out = tide(&["run", "tests/fixtures/always_pass.lua"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let log = stdout(&out);
+    assert!(log.contains(" always passed nil\n"), "{log}");
+    assert!(log.contains(" status: passed\n"), "{log}");
+}
+
+#[test]
+fn always_runs_after_a_failing_run_with_the_failed_step() {
+    let out = tide(&["run", "tests/fixtures/always_after_failure.lua"]);
+    assert_eq!(code(&out), 1);
+    let log = stdout(&out);
+    assert!(log.contains(" always failed test\n"), "{log}");
+    assert!(!log.contains(" never\n"), "{log}");
+    assert!(log.contains(" status: failed\n"), "{log}");
+}
+
+#[test]
+fn an_error_in_always_does_not_hide_the_step_failure() {
+    let out = tide(&["run", "tests/fixtures/always_error_after_failure.lua"]);
+    assert_eq!(code(&out), 1);
+    let log = stdout(&out);
+    assert!(log.contains("step `test` failed"), "{log}");
+    assert!(log.contains("always failed: "), "{log}");
+    assert!(log.contains("cleanup broke"), "{log}");
+}
+
+#[test]
+fn an_error_in_always_fails_a_run_that_passed() {
+    let out = tide(&["run", "tests/fixtures/always_error_after_pass.lua"]);
+    assert_eq!(code(&out), 1);
+    let log = stdout(&out);
+    assert!(log.contains("always failed: "), "{log}");
+    assert!(log.contains(" status: failed\n"), "{log}");
 }

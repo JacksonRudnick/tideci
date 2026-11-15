@@ -75,8 +75,10 @@ pub fn run() {
                         .join("\n"),
                 )
             });
-            if runner::run(&path, &source, &job, &values) == Outcome::Failed {
-                exit(FAILED);
+            match runner::run(&path, &source, &job, &values) {
+                Outcome::Passed => {}
+                Outcome::Failed => exit(FAILED),
+                Outcome::ConfigError => exit(CONFIG_ERROR),
             }
         }
         Command::Serve => println!("Serve"),
