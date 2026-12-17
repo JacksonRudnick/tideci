@@ -2,22 +2,29 @@
 {% block title %}{{ heading }} · tideci{% endblock %}
 {% block crumb %}<a href="/jobs">Jobs</a> / {{ heading }}{% endblock %}
 {% block main %}
-<div class="heading"><div><h1>{{ heading }}</h1></div></div>
+<div class="heading"><div><h1>{{ heading }}</h1><p>Folders organize jobs in tideci.</p></div></div>
 <div class="forms">
   {% if !error.is_empty() %}<p class="error" role="alert">{{ error }}</p>{% endif %}
-  <form class="form-section" method="post" action="{{ form_action }}">
+  <form method="post" action="{{ form_action }}" class="settings">
     <input type="hidden" name="csrf" value="{{ csrf }}">
-    <div class="field"><label for="folder-name">Folder name</label><input id="folder-name" name="name" value="{{ name }}" required autocomplete="off"></div>
-    <div class="field"><label for="folder-parent">Parent folder</label><select id="folder-parent" name="parent_id">{{ parent_options|safe }}</select><p class="hint">Leave at top level, or choose where this folder sits.</p></div>
-    <div class="btn-row"><button class="btn btn-primary" type="submit">Save folder</button><a class="btn" href="/jobs">Cancel</a></div>
+    <section class="form-section with-intro">
+      <div class="form-intro"><h2>Folder</h2><p class="hint">Name the folder and choose where it sits.</p></div>
+      <div class="form-fields">
+        <div class="field"><label for="folder-name">Folder name</label><input id="folder-name" name="name" value="{{ name }}" required autocomplete="off"></div>
+        <div class="field"><label for="folder-parent">Parent folder</label><select id="folder-parent" name="parent_id">{{ parent_options|safe }}</select><p class="hint">Leave at top level, or choose where this folder sits.</p></div>
+        <div class="btn-row"><button class="btn btn-primary" type="submit">Save folder</button><a class="btn" href="/jobs">Cancel</a></div>
+      </div>
+    </section>
   </form>
   {% if existing %}
-  <section class="form-section">
-    <div><h2>Delete folder</h2><p class="hint">{% if nonempty %}This folder still has jobs or subfolders. Move or delete them first.{% else %}Folders can only be deleted when empty.{% endif %}</p></div>
-    <form method="post" action="{{ delete_action }}">
-      <input type="hidden" name="csrf" value="{{ csrf }}">
-      <button class="btn btn-danger" type="submit"{% if nonempty %} disabled{% endif %}>Delete folder</button>
-    </form>
+  <section class="form-section with-intro settings">
+    <div class="form-intro"><h2>Delete folder</h2><p class="hint">{% if nonempty %}This folder still has jobs or subfolders. Move or delete them first.{% else %}Folders can only be deleted when empty.{% endif %}</p></div>
+    <div class="form-fields">
+      <form method="post" action="{{ delete_action }}">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <button class="btn btn-danger" type="submit"{% if nonempty %} disabled{% endif %}>Delete folder</button>
+      </form>
+    </div>
   </section>
   {% endif %}
 </div>

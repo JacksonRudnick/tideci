@@ -6,27 +6,31 @@
 <div class="forms">
   <form method="post" action="/jobs/{{ job_id }}/run">
     <input type="hidden" name="csrf" value="{{ csrf }}">
-    <section class="form-section">
-      <div><h2>Parameters</h2><p class="hint">Values below apply to this run only.</p></div>
-      {% if params.is_empty() %}
-      <p class="hint">This job has no parameters.</p>
-      {% else %}
-      {% for p in params %}
-      <div class="field">
-        <label for="param-{{ loop.index }}">{{ p.name }}</label>
-        <input id="param-{{ loop.index }}" name="param:{{ p.name }}" type="{{ p.input_type }}" value="{{ p.value }}" placeholder="{{ p.placeholder }}"{% if p.required %} required{% endif %} autocomplete="off">
-        {% if p.secret %}<p class="hint">Secret value; not shown in the log.</p>{% endif %}
+    <section class="form-section with-intro">
+      <div class="form-intro"><h2>Parameters</h2><p class="hint">Values below apply to this run only.</p></div>
+      <div class="form-fields">
+        {% if params.is_empty() %}
+        <p class="hint">This job has no parameters.</p>
+        {% else %}
+        {% for p in params %}
+        <div class="field">
+          <label for="param-{{ loop.index }}">{{ p.name }}</label>
+          <input id="param-{{ loop.index }}" name="param:{{ p.name }}" type="{{ p.input_type }}" value="{{ p.value }}" placeholder="{{ p.placeholder }}"{% if p.required %} required{% endif %} autocomplete="off">
+          {% if p.secret %}<p class="hint">Secret value; not shown in the log.</p>{% endif %}
+        </div>
+        {% endfor %}
+        {% endif %}
       </div>
-      {% endfor %}
-      {% endif %}
     </section>
-    <section class="form-section">
-      <div class="field"><label for="run-version">Job file version</label>
-        <select id="run-version" name="version">
-          <option value="">Current version (latest or pinned)</option>
-          {% for v in versions %}<option value="{{ v.commit }}">{{ v.short }} · fetched {{ v.fetched }}</option>{% endfor %}
-        </select>
-        <p class="hint">Run a saved version once without changing the job's current version.</p>
+    <section class="form-section with-intro">
+      <div class="form-intro"><h2>Version</h2><p class="hint">Run a saved version once without changing the job's current version.</p></div>
+      <div class="form-fields">
+        <div class="field"><label for="run-version">Job file version</label>
+          <select id="run-version" name="version">
+            <option value="">Current version (latest or pinned)</option>
+            {% for v in versions %}<option value="{{ v.commit }}">{{ v.short }} · fetched {{ v.fetched }}</option>{% endfor %}
+          </select>
+        </div>
       </div>
     </section>
     <div class="btn-row"><button class="btn btn-primary" type="submit">Start run</button><a class="btn" href="/jobs/{{ job_id }}">Cancel</a></div>

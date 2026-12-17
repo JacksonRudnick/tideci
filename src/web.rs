@@ -244,6 +244,7 @@ pub async fn router(
         .route("/style.css", get(style))
         .route("/app.js", get(app_script))
         .route("/setup.js", get(setup_script))
+        .route("/favicon.svg", get(favicon))
         .route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }))
         .layer(middleware::from_fn(security_headers))
         .with_state(app))
@@ -1360,9 +1361,9 @@ fn tree_html(
     statuses: &BTreeMap<i64, String>,
     manage: bool,
 ) -> String {
-    let mut out = String::from("<div class=\"tree\"><ul>");
+    let mut out = String::from("<div class=\"panel\"><div class=\"tree\"><ul>");
     write_tree(&mut out, folders, jobs, statuses, None, manage);
-    out.push_str("</ul></div>");
+    out.push_str("</ul></div></div>");
     if jobs.is_empty() && folders.is_empty() {
         return "<div class=\"panel empty\"><p>No jobs yet. Create your first job to get started.</p></div>".into();
     }
@@ -3403,6 +3404,13 @@ async fn app_script() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
         include_str!("../templates/app.js"),
+    )
+}
+
+async fn favicon() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")],
+        include_str!("../templates/favicon.svg"),
     )
 }
 

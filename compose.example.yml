@@ -1,0 +1,18 @@
+services:
+  tideci:
+    build: .
+    image: tideci:latest
+    restart: unless-stopped
+    ports:
+      # Bound to localhost; host nginx proxies to it. Do not expose it.
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./data:/data
+    environment:
+      # Match these to the owner of ./data on the host.
+      PUID: "1000"
+      PGID: "1000"
+      # nginx is the only client; it sets X-Forwarded-For.
+      TIDE_TRUST_PROXY: "true"
+    # tideci waits up to 60s for running jobs to stop.
+    stop_grace_period: 70s

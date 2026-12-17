@@ -1,6 +1,6 @@
 {% extends "app.html" %}
 {% block title %}Configure {{ view.name }} · tideci{% endblock %}
-{% block crumb %}<a href="/jobs">Jobs</a> / <a href="/jobs/{{ view.id }}">{{ view.path }}</a> / Configuration{% endblock %}
+{% block crumb %}<a href="/jobs">Jobs</a> / <a href="/jobs/{{ view.id }}">{{ view.name }}</a> / Configuration{% endblock %}
 {% block actions %}<a class="btn btn-primary" href="/jobs/{{ view.id }}/run">Run job</a>{% endblock %}
 {% block main %}
 <div class="heading">
@@ -20,105 +20,115 @@
 
   <form method="post" action="/jobs/{{ view.id }}/config">
     <input type="hidden" name="csrf" value="{{ csrf }}">
-    <section class="form-section">
-      <div><h2>Source</h2><p class="hint">Where tideci finds this job file.</p></div>
-      <div class="field"><label for="job-name">Job name</label><input id="job-name" name="name" value="{{ view.name }}" required autocomplete="off"></div>
-      <div class="field"><label for="job-folder">Tideci folder</label>
-        <input id="job-folder" value="{{ view.folder_display }}" readonly>
-        <input type="hidden" id="folder_id" name="folder_id" value="{{ view.folder_id }}">
-        <div class="btn-row"><button class="btn" type="button" data-open-dialog="folder-picker">Choose folder</button></div>
-      </div>
-      <div class="field"><label for="job-repo">Repository URL</label><input id="job-repo" name="repo_url" value="{{ view.repo_url }}" required autocomplete="off"></div>
-      <div class="form-grid">
-        <div class="field"><label for="job-branch">Branch</label><input id="job-branch" name="branch" value="{{ view.branch }}" required></div>
-        <div class="field"><label for="job-file">Job file</label><input id="job-file" name="file_path" value="{{ view.file_path }}" required></div>
+    <section class="form-section with-intro">
+      <div class="form-intro"><h2>Source</h2><p class="hint">Where tideci finds this job file.</p></div>
+      <div class="form-fields">
+        <div class="field"><label for="job-name">Job name</label><input id="job-name" name="name" value="{{ view.name }}" required autocomplete="off"></div>
+        <div class="field"><label for="job-folder">Tideci folder</label>
+          <input id="job-folder" value="{{ view.folder_display }}" readonly>
+          <input type="hidden" id="folder_id" name="folder_id" value="{{ view.folder_id }}">
+          <div class="btn-row"><button class="btn" type="button" data-open-dialog="folder-picker">Choose folder</button></div>
+        </div>
+        <div class="field"><label for="job-repo">Repository URL</label><input id="job-repo" name="repo_url" value="{{ view.repo_url }}" required autocomplete="off"></div>
+        <div class="form-grid">
+          <div class="field"><label for="job-branch">Branch</label><input id="job-branch" name="branch" value="{{ view.branch }}" required></div>
+          <div class="field"><label for="job-file">Job file</label><input id="job-file" name="file_path" value="{{ view.file_path }}" required></div>
+        </div>
       </div>
     </section>
-    <section class="form-section">
-      <div><h2>Run settings</h2><p class="hint">Set limits and overrides for this job.</p></div>
-      <div class="form-grid">
-        <div class="field"><label for="job-timeout">Timeout (seconds)</label><input id="job-timeout" name="timeout_secs" type="number" min="1" max="5256000" value="{{ view.timeout_secs }}" required></div>
-        <div class="field"><label for="job-queue-cap">Queue cap override</label><input id="job-queue-cap" name="queue_cap" type="number" min="1" value="{{ view.queue_cap }}" placeholder="Server default"><p class="hint">Scheduled runs only; leave blank for the server default.</p></div>
-        <div class="field"><label for="job-schedule">Schedule</label><input id="job-schedule" name="schedule" value="{{ view.schedule }}" placeholder="Not set" autocomplete="off" data-schedule-preview>{% if !view.schedule_error.is_empty() %}<p class="error" id="schedule-error" role="alert">{{ view.schedule_error }}</p>{% else %}<p class="error" id="schedule-error" role="alert" hidden></p>{% endif %}<p class="hint">5-field cron in {{ view.timezone }}.</p><ul id="schedule-preview" class="next-runs" aria-label="Next run times">{% for time in view.next_runs %}<li>{{ time }}</li>{% endfor %}</ul></div>
-        <div class="field"><label for="job-pin">Pinned commit</label><input id="job-pin" name="pinned_commit" value="{{ view.pinned_commit }}" placeholder="Newest on branch" autocomplete="off"><p class="hint">Leave blank to use the newest commit on the branch.</p></div>
+    <section class="form-section with-intro">
+      <div class="form-intro"><h2>Run settings</h2><p class="hint">Set limits and overrides for this job.</p></div>
+      <div class="form-fields">
+        <div class="form-grid">
+          <div class="field"><label for="job-timeout">Timeout (seconds)</label><input id="job-timeout" name="timeout_secs" type="number" min="1" max="5256000" value="{{ view.timeout_secs }}" required></div>
+          <div class="field"><label for="job-queue-cap">Queue cap override</label><input id="job-queue-cap" name="queue_cap" type="number" min="1" value="{{ view.queue_cap }}" placeholder="Server default"><p class="hint">Scheduled runs only; leave blank for the server default.</p></div>
+          <div class="field"><label for="job-schedule">Schedule</label><input id="job-schedule" name="schedule" value="{{ view.schedule }}" placeholder="Not set" autocomplete="off" data-schedule-preview>{% if !view.schedule_error.is_empty() %}<p class="error" id="schedule-error" role="alert">{{ view.schedule_error }}</p>{% else %}<p class="error" id="schedule-error" role="alert" hidden></p>{% endif %}<p class="hint">5-field cron in {{ view.timezone }}.</p><ul id="schedule-preview" class="next-runs" aria-label="Next run times">{% for time in view.next_runs %}<li>{{ time }}</li>{% endfor %}</ul></div>
+          <div class="field"><label for="job-pin">Pinned commit</label><input id="job-pin" name="pinned_commit" value="{{ view.pinned_commit }}" placeholder="Newest on branch" autocomplete="off"><p class="hint">Leave blank to use the newest commit on the branch.</p></div>
+        </div>
+        <div class="checks">
+          <label class="check"><input type="checkbox" name="catch_up" value="1"{% if view.catch_up %} checked{% endif %}><span class="check-text">Catch up missed scheduled runs on startup<span class="hint">Runs once on startup, however many scheduled times were missed.</span></span></label>
+          <label class="check"><input type="checkbox" name="notify_on_failure" value="1"{% if view.notify_on_failure %} checked{% endif %}><span class="check-text">Notify on failure<span class="hint">Notifications are not available yet.</span></span></label>
+        </div>
+        <div class="btn-row"><button class="btn btn-primary" type="submit">Save changes</button></div>
       </div>
-      <div class="checks">
-        <label class="check"><input type="checkbox" name="catch_up" value="1"{% if view.catch_up %} checked{% endif %}> Catch up missed scheduled runs on startup <span class="hint">Runs once on startup, however many scheduled times were missed.</span></label>
-        <label class="check"><input type="checkbox" name="notify_on_failure" value="1"{% if view.notify_on_failure %} checked{% endif %}> Notify on failure <span class="hint">Notifications are not available yet.</span></label>
-      </div>
-      <div class="btn-row"><button class="btn btn-primary" type="submit">Save changes</button></div>
     </section>
   </form>
 
-  <section class="form-section">
-    <div><h2>Environment variables</h2><p class="hint">Passed to every command of this job.</p></div>
-    {% if !view.env.is_empty() %}
-    <div class="override-list">
-      {% for row in view.env %}
-      <div class="setting-row">
-        <form class="inline-form" method="post" action="/jobs/{{ view.id }}/env">
-          <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="key" value="{{ row.key }}">
-          <strong class="row-key">{{ row.key }}</strong>
-          <input name="value" type="{{ row.input_type }}" value="{{ row.input_value }}" placeholder="{{ row.placeholder }}" autocomplete="off">
-          <label class="check"><input type="checkbox" name="secret" value="1"{% if row.is_secret %} checked{% endif %}> Secret</label>
-          <button class="btn" type="submit">Save</button>
-        </form>
-        <form method="post" action="/jobs/{{ view.id }}/env/delete">
-          <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="key" value="{{ row.key }}">
-          <button class="btn btn-danger" type="submit">Delete</button>
-        </form>
+  <section class="form-section with-intro">
+    <div class="form-intro"><h2>Environment variables</h2><p class="hint">Passed to every command of this job.</p></div>
+    <div class="form-fields">
+      {% if !view.env.is_empty() %}
+      <div class="override-list">
+        {% for row in view.env %}
+        <div class="setting-row">
+          <form class="inline-form" method="post" action="/jobs/{{ view.id }}/env">
+            <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="key" value="{{ row.key }}">
+            <strong class="row-key">{{ row.key }}</strong>
+            <input name="value" type="{{ row.input_type }}" value="{{ row.input_value }}" placeholder="{{ row.placeholder }}" autocomplete="off">
+            <label class="check"><input type="checkbox" name="secret" value="1"{% if row.is_secret %} checked{% endif %}> Secret</label>
+            <button class="btn" type="submit">Save</button>
+          </form>
+          <form method="post" action="/jobs/{{ view.id }}/env/delete">
+            <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="key" value="{{ row.key }}">
+            <button class="btn btn-danger" type="submit">Delete</button>
+          </form>
+        </div>
+        {% endfor %}
       </div>
-      {% endfor %}
+      {% endif %}
+      <form class="setting-row add-row" method="post" action="/jobs/{{ view.id }}/env">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input name="key" placeholder="KEY" aria-label="Environment variable key" required autocomplete="off">
+        <input name="value" placeholder="Value" aria-label="Environment variable value" autocomplete="off">
+        <label class="check"><input type="checkbox" name="secret" value="1"> Secret</label>
+        <button class="btn" type="submit">Add env var</button>
+      </form>
     </div>
-    {% endif %}
-    <form class="setting-row add-row" method="post" action="/jobs/{{ view.id }}/env">
-      <input type="hidden" name="csrf" value="{{ csrf }}">
-      <input name="key" placeholder="KEY" required autocomplete="off">
-      <input name="value" placeholder="Value" autocomplete="off">
-      <label class="check"><input type="checkbox" name="secret" value="1"> Secret</label>
-      <button class="btn" type="submit">Add env var</button>
-    </form>
   </section>
 
-  <section class="form-section">
-    <div><h2>Parameter overrides</h2><p class="hint">Saved values used instead of the job file defaults.</p></div>
-    {% if !view.overrides.is_empty() %}
-    <div class="override-list">
-      {% for row in view.overrides %}
-      <div class="setting-row{% if row.orphaned %} orphaned{% endif %}">
-        <form class="inline-form" method="post" action="/jobs/{{ view.id }}/overrides">
-          <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="name" value="{{ row.name }}">
-          <strong class="row-key">{{ row.name }}</strong>
-          {% if row.orphaned %}<span class="badge muted">Unused</span>{% endif %}
-          <input name="value" type="{{ row.input_type }}" value="{{ row.input_value }}" placeholder="{{ row.placeholder }}" autocomplete="off">
-          <label class="check"><input type="checkbox" name="secret" value="1"{% if row.is_secret %} checked{% endif %}> Secret</label>
-          <button class="btn" type="submit">Save</button>
-        </form>
-        <form method="post" action="/jobs/{{ view.id }}/overrides/delete">
-          <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="name" value="{{ row.name }}">
-          <button class="btn btn-danger" type="submit">Delete</button>
-        </form>
+  <section class="form-section with-intro">
+    <div class="form-intro"><h2>Parameter overrides</h2><p class="hint">Saved values used instead of the job file defaults.</p></div>
+    <div class="form-fields">
+      {% if !view.overrides.is_empty() %}
+      <div class="override-list">
+        {% for row in view.overrides %}
+        <div class="setting-row{% if row.orphaned %} orphaned{% endif %}">
+          <form class="inline-form" method="post" action="/jobs/{{ view.id }}/overrides">
+            <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="name" value="{{ row.name }}">
+            <strong class="row-key">{{ row.name }}</strong>
+            {% if row.orphaned %}<span class="badge muted">Unused</span>{% endif %}
+            <input name="value" type="{{ row.input_type }}" value="{{ row.input_value }}" placeholder="{{ row.placeholder }}" autocomplete="off">
+            <label class="check"><input type="checkbox" name="secret" value="1"{% if row.is_secret %} checked{% endif %}> Secret</label>
+            <button class="btn" type="submit">Save</button>
+          </form>
+          <form method="post" action="/jobs/{{ view.id }}/overrides/delete">
+            <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="name" value="{{ row.name }}">
+            <button class="btn btn-danger" type="submit">Delete</button>
+          </form>
+        </div>
+        {% endfor %}
       </div>
-      {% endfor %}
+      {% endif %}
+      <form class="setting-row add-row" method="post" action="/jobs/{{ view.id }}/overrides">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input name="name" placeholder="Param name" aria-label="Parameter name" required autocomplete="off">
+        <input name="value" placeholder="Value" aria-label="Parameter value" autocomplete="off">
+        <label class="check"><input type="checkbox" name="secret" value="1"> Secret</label>
+        <button class="btn" type="submit">Add override</button>
+      </form>
     </div>
-    {% endif %}
-    <form class="setting-row add-row" method="post" action="/jobs/{{ view.id }}/overrides">
-      <input type="hidden" name="csrf" value="{{ csrf }}">
-      <input name="name" placeholder="Param name" required autocomplete="off">
-      <input name="value" placeholder="Value" autocomplete="off">
-      <label class="check"><input type="checkbox" name="secret" value="1"> Secret</label>
-      <button class="btn" type="submit">Add override</button>
-    </form>
   </section>
 
-  <section class="form-section">
-    <div><h2>Maintenance</h2><p class="hint">Fetch and validate the job file, wipe the workspace, or delete the job.</p></div>
-    <div class="btn-row">
-      <form method="post" action="/jobs/{{ view.id }}/refresh"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn" type="submit">Refresh job file</button></form>
-      <form method="post" action="/jobs/{{ view.id }}/wipe-workspace"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn btn-danger" type="submit"{% if view.running %} disabled{% endif %}>Wipe workspace</button></form>
-      <button class="btn btn-danger" type="button" data-open-dialog="delete-job"{% if view.running %} disabled{% endif %}>Delete job</button>
+  <section class="form-section with-intro">
+    <div class="form-intro"><h2>Maintenance</h2><p class="hint">Fetch and validate the job file, wipe the workspace, or delete the job.</p></div>
+    <div class="form-fields">
+      <div class="btn-row">
+        <form method="post" action="/jobs/{{ view.id }}/refresh"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn" type="submit">Refresh job file</button></form>
+        <form method="post" action="/jobs/{{ view.id }}/wipe-workspace"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn btn-danger" type="submit"{% if view.running %} disabled{% endif %}>Wipe workspace</button></form>
+        <button class="btn btn-danger" type="button" data-open-dialog="delete-job"{% if view.running %} disabled{% endif %}>Delete job</button>
+      </div>
+      <p class="hint">{% if view.running %}Stop the running job before wiping its workspace or deleting it.{% endif %}</p>
     </div>
-    <p class="hint">{% if view.running %}Stop the running job before wiping its workspace or deleting it.{% endif %}</p>
   </section>
 </div>
 

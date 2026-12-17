@@ -1,28 +1,61 @@
 {% extends "app.html" %}
 {% block title %}Settings · tideci{% endblock %}
-{% block crumb %}Settings{% endblock %}
 {% block main %}
 <div class="heading"><div><h1>Settings</h1><p>Manage settings for this tideci server.</p></div></div>
 <form class="settings forms" method="post" action="/settings"><input type="hidden" name="csrf" value="{{ csrf }}">
 {% if !error.is_empty() %}<p class="error" role="alert">{{ error }}</p>{% endif %}
 {% if saved %}<p class="success" role="status">Settings saved.</p>{% endif %}
-<section class="form-section"><div><h2>Server</h2><p class="hint">The address used for links and secure sessions.</p></div><div class="field"><label for="settings-url">Base URL</label><input id="settings-url" name="base_url" type="url" value="{{ settings.base_url }}" required></div></section>
-<section class="form-section"><div><h2>SSH public key</h2><p class="hint">Add this key to GitHub to read private repositories over SSH. For a public repository, use its HTTPS URL instead.</p></div><div class="field"><label for="settings-ssh-key">tideci public key</label><input id="settings-ssh-key" value="{{ ssh_public_key }}" readonly><button class="btn" type="button" data-copy-target="settings-ssh-key">Copy key</button></div></section>
-<section class="form-section"><div><h2>Runs and logs</h2><p class="hint">Limits that apply to jobs on this server.</p></div><div class="form-grid"><div class="field"><label for="settings-concurrency">Max concurrent runs</label><input id="settings-concurrency" name="max_concurrent" type="number" min="1" max="256" value="{{ settings.max_concurrent }}" required></div><div class="field"><label for="settings-log">Max log size (MiB)</label><input id="settings-log" name="max_log_mb" type="number" min="1" max="1024" value="{{ settings.max_log_mb }}" required></div></div></section>
-<section class="form-section"><div><h2>Scheduling and retention</h2><p class="hint">The timezone applies to job schedules. Log retention cleanup is not available yet.</p></div><div class="form-grid"><div class="field"><label for="settings-timezone">Timezone</label><input id="settings-timezone" name="timezone" value="{{ settings.timezone }}" required></div><div class="field"><label for="settings-retention">Log retention (days)</label><input id="settings-retention" name="retention_days" type="number" min="1" max="36500" value="{{ settings.retention_days }}" required></div></div></section>
+<section class="form-section with-intro">
+  <div class="form-intro"><h2>Server</h2><p class="hint">The address used for links and secure sessions.</p></div>
+  <div class="form-fields">
+    <div class="field"><label for="settings-url">Base URL</label><input id="settings-url" name="base_url" type="url" value="{{ settings.base_url }}" required></div>
+  </div>
+</section>
+<section class="form-section with-intro">
+  <div class="form-intro"><h2>SSH public key</h2><p class="hint">Add this key to GitHub to read private repositories over SSH. For a public repository, use its HTTPS URL instead.</p></div>
+  <div class="form-fields">
+    <div class="field"><label for="settings-ssh-key">tideci public key</label>
+      <div class="input-with-action"><input id="settings-ssh-key" value="{{ ssh_public_key }}" readonly><button class="btn" type="button" data-copy-target="settings-ssh-key">Copy key</button></div>
+    </div>
+  </div>
+</section>
+<section class="form-section with-intro">
+  <div class="form-intro"><h2>Runs and logs</h2><p class="hint">Limits that apply to jobs on this server.</p></div>
+  <div class="form-fields">
+    <div class="form-grid">
+      <div class="field"><label for="settings-concurrency">Max concurrent runs</label><input id="settings-concurrency" name="max_concurrent" type="number" min="1" max="256" value="{{ settings.max_concurrent }}" required></div>
+      <div class="field"><label for="settings-log">Max log size (MiB)</label><input id="settings-log" name="max_log_mb" type="number" min="1" max="1024" value="{{ settings.max_log_mb }}" required></div>
+    </div>
+  </div>
+</section>
+<section class="form-section with-intro">
+  <div class="form-intro"><h2>Scheduling and retention</h2><p class="hint">The timezone applies to job schedules. Retention cleanup is not available yet.</p></div>
+  <div class="form-fields">
+    <div class="form-grid">
+      <div class="field"><label for="settings-timezone">Timezone</label><input id="settings-timezone" name="timezone" value="{{ settings.timezone }}" required></div>
+      <div class="field"><label for="settings-retention">Log retention (days)</label><input id="settings-retention" name="retention_days" type="number" min="1" max="36500" value="{{ settings.retention_days }}" required><p class="hint">Saved for now; cleanup is not available yet.</p></div>
+    </div>
+  </div>
+</section>
 <div class="btn-row"><button class="btn btn-primary" type="submit">Save settings</button></div></form>
-<div class="forms">
-{% if imported %}<p class="success" role="status">Import complete.</p>{% endif %}
-<section class="form-section"><div><h2>Export</h2><p class="hint">Download folders, jobs, settings, and encrypted secrets as a TOML file.</p></div>
-<form method="post" action="/settings/export" class="field"><input type="hidden" name="csrf" value="{{ csrf }}">
-<label for="export-passphrase">Passphrase</label><input id="export-passphrase" name="passphrase" type="password" required autocomplete="new-password">
-<p class="hint">Required. Secret env vars, secret param overrides, and the ntfy token are encrypted with this passphrase.</p>
-<div class="btn-row"><button class="btn btn-primary" type="submit">Download export</button></div></form></section>
-<section class="form-section"><div><h2>Import</h2><p class="hint">Preview an export file, then merge it into this server.</p></div>
-<form method="post" action="/import" class="field"><input type="hidden" name="csrf" value="{{ csrf }}">
-<label for="import-file">Export file</label><input id="import-file" type="file" accept=".toml,application/toml" data-import-file>
-<label for="import-content">Or paste the export</label><textarea id="import-content" name="content" rows="6" required></textarea>
-<label for="import-passphrase">Passphrase</label><input id="import-passphrase" name="passphrase" type="password" required autocomplete="off">
-<div class="btn-row"><button class="btn btn-primary" type="submit">Preview import</button></div></form></section>
+
+<div class="forms settings-io">
+<section class="form-section with-intro">
+  <div class="form-intro"><h2>Export</h2><p class="hint">Download folders, jobs, settings, and encrypted secrets as a TOML file.</p></div>
+  <form method="post" action="/settings/export" class="form-fields"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="text" autocomplete="username" value="tideci" hidden>
+    <div class="field"><label for="export-passphrase">Passphrase</label><input id="export-passphrase" name="passphrase" type="password" required autocomplete="new-password"><p class="hint">Required. Secret env vars, secret param overrides, and the ntfy token are encrypted with this passphrase.</p></div>
+    <div class="btn-row"><button class="btn btn-primary" type="submit">Download export</button></div>
+  </form>
+</section>
+<section class="form-section with-intro">
+  <div class="form-intro"><h2>Import</h2><p class="hint">Preview an export file, then merge it into this server.</p></div>
+  <form method="post" action="/import" class="form-fields"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="text" autocomplete="username" value="tideci" hidden>
+    {% if imported %}<p class="success" role="status">Import complete.</p>{% endif %}
+    <div class="field"><label for="import-file">Export file</label><input id="import-file" type="file" accept=".toml,application/toml" data-import-file></div>
+    <div class="field"><label for="import-content">Or paste the export</label><textarea id="import-content" name="content" rows="6" required></textarea></div>
+    <div class="field"><label for="import-passphrase">Passphrase</label><input id="import-passphrase" name="passphrase" type="password" required autocomplete="off"></div>
+    <div class="btn-row"><button class="btn btn-primary" type="submit">Preview import</button></div>
+  </form>
+</section>
 </div>
 {% endblock %}

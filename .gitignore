@@ -5,3 +5,6 @@
 .impeccable/
 .playwright-cli/
 PRODUCT.md
+
+/compose.yml
+/data

@@ -1,6 +1,5 @@
 {% extends "app.html" %}
 {% block title %}Overview · tideci{% endblock %}
-{% block crumb %}Overview{% endblock %}
 {% block actions %}<a class="btn btn-primary" href="/jobs/new">New job</a>{% endblock %}
 {% block main %}
 <div class="heading">
@@ -13,9 +12,9 @@
     <div id="overview-tree">{{ tree|safe }}</div>
   </section>
   <section>
-    <div class="section-head"><h2>Running now</h2><span>{{ active_count }} active</span></div>
+    <div class="section-head"><h2>Active runs</h2><span>{{ active_count }} active</span></div>
     {% if active.is_empty() %}
-    <div class="panel empty"><p>Nothing is running.</p></div>
+    <div class="panel empty"><p>Nothing is running right now.</p></div>
     {% else %}
     <div class="panel">
       {% for run in active %}

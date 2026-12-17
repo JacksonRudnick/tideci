@@ -2,12 +2,12 @@
 {% block title %}Sign in · tideci{% endblock %}
 {% block content %}
 <main class="auth">
-  <aside class="auth-aside"><strong class="brand">tideci</strong><h1>Your jobs, close at hand.</h1><p>Sign in to see what’s running and manage your jobs.</p></aside>
+  <aside class="auth-aside"><strong class="brand"><img class="brand-mark" src="/favicon.svg" alt="" width="24" height="24">tideci</strong><div class="auth-pitch"><h1>Your jobs, close at hand.</h1><p>Sign in to see what’s running and manage your jobs.</p></div></aside>
   <div class="auth-main"><form class="auth-form" method="post" action="/login">
     <h2>Sign in</h2><p class="intro">Use the account you created during setup.</p>
     {% if !error.is_empty() %}<p class="error" role="alert">{{ error }}</p>{% endif %}
     <input type="hidden" name="csrf" value="{{ csrf }}">
-    <label>Username<input name="username" required maxlength="128" autocomplete="username"></label>
+    <label>Username<input name="username" required maxlength="128" autocomplete="username" autofocus></label>
     <label>Password<input name="password" type="password" required maxlength="1024" autocomplete="current-password"></label>
     <button type="submit">Sign in</button>
     <p class="hint">Forgot your password? Reset it from the server terminal with <code>tide reset-password</code>.</p>

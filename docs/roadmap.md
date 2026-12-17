@@ -196,10 +196,10 @@ Goal: jobs run on their own and tell you when something breaks. **After this pha
 **Done when:** export, wipe the data folder, set up fresh, import, and every job and secret comes back.
 
 ### M15: packaging (S)
-- [ ] Multi-stage Dockerfile: compile in a Rust image, copy the binary + `git` + `ssh` into a Debian slim runtime image, built for linux/amd64 and linux/arm64
-- [ ] Non-root user with configurable user/group IDs
-- [ ] `Dockerfile.custom.example`, `compose.example.yml` (with stop timeout), `nginx.example.conf`
-- [ ] README quick start, screenshots
+- [x] Multi-stage Dockerfile: compile in a Rust image, copy the binary + `git` + `ssh` into a Debian slim runtime image, built for linux/amd64 and linux/arm64
+- [x] Non-root user with configurable user/group IDs
+- [x] `Dockerfile.custom.example`, `compose.example.yml` (with stop timeout), `nginx.example.conf`
+- [x] README quick start, screenshots
 
 **Done when:** someone could run it from the README alone.
 

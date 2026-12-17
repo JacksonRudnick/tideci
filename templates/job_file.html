@@ -1,6 +1,6 @@
 {% extends "app.html" %}
 {% block title %}{{ job_name }} file · tideci{% endblock %}
-{% block crumb %}<a href="/jobs">Jobs</a> / <a href="/jobs/{{ job_id }}">{{ path }}</a> / Job file{% endblock %}
+{% block crumb %}<a href="/jobs">Jobs</a> / <a href="/jobs/{{ job_id }}">{{ job_name }}</a> / Job file{% endblock %}
 {% block actions %}
 <a class="btn btn-primary" href="/jobs/{{ job_id }}/run">Run job</a>
 {% endblock %}

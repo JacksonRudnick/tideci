@@ -89,8 +89,17 @@ document.addEventListener('click', event => {
       }
       const display = hidden ? hidden.closest('.field').querySelector('input[readonly]') : null;
       updatePickerSelection(dialog, display);
+      const search = dialog.querySelector('[data-picker-search]');
+      if (search) {
+        search.value = '';
+        filterPicker(dialog.querySelector('[data-picker-tree]'), '');
+      }
     }
     openDialog(id);
+    if (id === 'folder-picker' && dialog) {
+      const search = dialog.querySelector('[data-picker-search]');
+      if (search) requestAnimationFrame(() => search.focus());
+    }
     return;
   }
   const close = event.target.closest('[data-close-dialog]');

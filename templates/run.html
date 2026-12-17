@@ -16,9 +16,9 @@
   {% if !failed_step.is_empty() %}<p class="notice">Failed step: {{ failed_step }}</p>{% endif %}
   <div class="detail-grid">
     <section>
-      <div class="section-head"><h2>Log</h2>{% if active %}<span id="live-indicator">Live</span>{% endif %}</div>
+      <div class="section-head"><h2>Log</h2>{% if active %}<span id="live-indicator" class="live">Live</span>{% endif %}</div>
       <p class="hint" id="run-log-empty"{% if !log.is_empty() %} hidden{% endif %}>No log output yet.</p>
-      <pre id="run-log" class="log">{{ log }}</pre>
+      <pre id="run-log" class="log" tabindex="0" aria-label="Run log">{{ log }}</pre>
       {% if active %}
       <div class="btn-row log-controls">
         <span class="hint" id="follow-note">Following live output</span>

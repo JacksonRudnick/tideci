@@ -2,19 +2,19 @@
 {% block content %}
 <div class="app">
 <aside class="sidebar">
-<a class="brand" href="/">tideci</a>
+<a class="brand" href="/"><img class="brand-mark" src="/favicon.svg" alt="" width="24" height="24">tideci</a>
 <nav aria-label="Main">
-<a href="/"{% if section == "overview" %} class="active" aria-current="page"{% endif %}>Overview</a>
-<a href="/running"{% if section == "running" %} class="active" aria-current="page"{% endif %}>Running</a>
-<a href="/jobs"{% if section == "jobs" %} class="active" aria-current="page"{% endif %}>Jobs</a>
-<a href="/settings"{% if section == "settings" %} class="active" aria-current="page"{% endif %}>Settings</a>
+<a href="/"{% if section == "overview" %} class="active" aria-current="page"{% endif %}><svg aria-hidden="true" focusable="false" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><rect x="2.5" y="2.5" width="4.25" height="4.25" rx=".8"/><rect x="9.25" y="2.5" width="4.25" height="4.25" rx=".8"/><rect x="2.5" y="9.25" width="4.25" height="4.25" rx=".8"/><rect x="9.25" y="9.25" width="4.25" height="4.25" rx=".8"/></svg>Overview</a>
+<a href="/running"{% if section == "running" %} class="active" aria-current="page"{% endif %}><svg aria-hidden="true" focusable="false" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1.75 8h2.75l1.5-3.5 3 7 1.5-3.5h3.75"/></svg>Running</a>
+<a href="/jobs"{% if section == "jobs" %} class="active" aria-current="page"{% endif %}><svg aria-hidden="true" focusable="false" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M2 4.25h4l1.25 1.5H14v6.25H2z"/><path d="M2 4.25V3h4.25l1 1.25"/></svg>Jobs</a>
+<a href="/settings"{% if section == "settings" %} class="active" aria-current="page"{% endif %}><svg aria-hidden="true" focusable="false" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M2.5 5h4M9.5 5h4M2.5 11h2M7.5 11h6"/><circle cx="8" cy="5" r="1.5"/><circle cx="6" cy="11" r="1.5"/></svg>Settings</a>
 </nav>
 </aside>
 <main class="workspace">
 <header class="workspace-head">
 <span class="crumb">{% block crumb %}{% endblock %}</span>
 <div class="head-actions">{% block actions %}{% endblock %}
-<form method="post" action="/logout"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="secondary btn-small">Sign out</button></form>
+<form method="post" action="/logout"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="secondary btn-small btn-quiet" type="submit">Sign out</button></form>
 </div>
 </header>
 {% block main %}{% endblock %}
