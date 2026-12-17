@@ -12,7 +12,5 @@ services:
       # Match these to the owner of ./data on the host.
       PUID: "1000"
       PGID: "1000"
-      # nginx is the only client; it sets X-Forwarded-For.
-      TIDE_TRUST_PROXY: "true"
     # tideci waits up to 60s for running jobs to stop.
     stop_grace_period: 70s

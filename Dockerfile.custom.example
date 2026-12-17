@@ -1,13 +1,12 @@
 # Build after the base image: docker build -f Dockerfile.custom.example -t tideci-custom .
-# Runs with the same PUID/PGID shim as the base image.
 FROM tideci:latest
-
-USER root
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       build-essential nodejs npm \
  && rm -rf /var/lib/apt/lists/*
+
+# For jobs that run docker, add docker.io here and mount /var/run/docker.sock.
 
 # Add more job tools here. For Rust:
 # ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:$PATH

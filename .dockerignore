@@ -2,3 +2,9 @@ target
 .git
 .github
 docs
+data
+*.db
+compose.yml
+.impeccable
+.playwright-cli
+PRODUCT.md

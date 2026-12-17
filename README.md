@@ -30,17 +30,17 @@ You need Docker with Compose.
 
 3. Open `http://localhost:8080` and enter the setup code. Setup creates one account and asks for the base URL, timezone, and limits.
 
-On a remote server, forward the port to reach setup from your machine: `ssh -L 8080:[IP_ADDRESS]:8080 server`, then open `http://localhost:8080`.
+On a remote server, forward the port to reach setup from your machine: `ssh -L 8080:127.0.0.1:8080 server`, then open `http://localhost:8080`.
 
-The image (`tideci:latest`) is Debian slim with tideci, `git`, `ssh`, and basic shell tools. It runs as a non-root user with the `PUID`/`PGID` you set. Everything lives in `./data`: the database, jobs, workspaces, logs, and SSH key. The server waits up to 60 seconds for running jobs to stop; `stop_grace_period: 70s` in the compose file covers that.
+The image (`tideci:latest`) is Debian slim with tideci, `git`, `ssh`, and basic shell tools. It runs as a non-root user with the `PUID`/`PGID` you set (the container starts as root, and the `tide` command drops to that user). Everything lives in `./data`: the database, jobs, workspaces, logs, and SSH key. The server waits up to 60 seconds for running jobs to stop; `stop_grace_period: 70s` in the compose file covers that.
 
 Without Compose:
 
 ```sh
 docker build -t tideci:latest .
 docker run -d --name tideci --restart unless-stopped \
-  -p [IP_ADDRESS]:8080:8080 -v "$PWD/data:/data" \
-  -e PUID=1000 -e PGID=1000 -e TIDE_TRUST_PROXY=true \
+  -p 127.0.0.1:8080:8080 -v "$PWD/data:/data" \
+  -e PUID=1000 -e PGID=1000 \
   --stop-timeout 70 tideci:latest
 ```
 
@@ -50,24 +50,24 @@ Tideci serves HTTP internally; put HTTPS in front of it. `nginx.example.conf` ha
 
 Replace `tide.home.lan` and the certificate paths, reload nginx, then set Base URL in **Settings** to the public HTTPS address, such as `https://tide.home.lan`. **Restrict direct access to tideci's listener:** the compose file binds it to localhost.
 
-Only set `TIDE_TRUST_PROXY=true` (the compose example does) when requests can reach tideci only through your trusted proxy. Configure the proxy to set `Host`, `X-Forwarded-Proto`, and `X-Forwarded-For` from the actual request. Do not forward untrusted client-supplied values. Forwarded addresses control login throttling.
+Only set `TIDE_TRUST_PROXY=true` when requests can reach tideci only through your trusted proxy; the compose example leaves it off. Configure the proxy to set `Host`, `X-Forwarded-Proto`, and `X-Forwarded-For` from the actual request. Do not forward untrusted client-supplied values. Forwarded addresses control login throttling.
 
 ## Configuration
 
 | Setting | Default | Env var |
 |---|---|---|
-| Listen address | `[IP_ADDRESS]:8080` (`[IP_ADDRESS]:8080` in the image, so published ports work) | `TIDE_LISTEN` |
+| Listen address | `127.0.0.1:8080` (`0.0.0.0:8080` in the image, so published ports work) | `TIDE_LISTEN` |
 | Data folder | `/data` | `TIDE_DATA_DIR` |
 | Scheduled queue cap (per job) | `10` | `TIDE_QUEUE_CAP` |
 | Trust proxy | off | `TIDE_TRUST_PROXY` |
 
-These settings can also be set in `tideci.toml` in the data folder; environment variables take precedence. The per-job queue cap override is on the job page.
+These settings can also be set in `tideci.toml` in the data folder; environment variables take precedence. The image sets `TIDE_LISTEN` as an environment variable, so `listen` in `tideci.toml` has no effect in the container. The per-job queue cap override is on the job page.
 
 Base URLs must use HTTPS except for localhost development.
 
 ## Maintenance
 
-Run commands inside the running container. They run as the same non-root user as the server and see the same data folder:
+Run commands inside the running container. The `tide` command goes through the shim, so it runs as the same non-root user as the server and sees the same data folder. Other exec commands run as root:
 
 ```sh
 docker compose exec tideci tide reset-password
@@ -91,6 +91,8 @@ docker build -f Dockerfile.custom.example -t tideci-custom .
 ```
 
 Then replace `build: .` with `image: tideci-custom` in `compose.yml`, and run `docker compose up -d`. The `PUID`/`PGID` handling works the same way.
+
+To let jobs run Docker commands, install the Docker CLI in your custom image and mount `/var/run/docker.sock` into the container. That is effectively root on the host, so do it only knowingly.
 
 ## Run a job file locally
 
