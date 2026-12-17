@@ -2185,7 +2185,6 @@ struct JobFilePage {
     section: &'static str,
     job_id: i64,
     job_name: String,
-    path: String,
     file_path: String,
     has_file: bool,
     commit: String,
@@ -2206,11 +2205,6 @@ async fn job_file_page(
     let Some(job) = jobs::job(&app.pool, id).await.map_err(internal)? else {
         return Err(StatusCode::NOT_FOUND);
     };
-    let folders = jobs::folders(&app.pool).await.map_err(internal)?;
-    let path = match job.folder_id {
-        Some(folder) => format!("{} / {}", folder_path(&folders, folder), job.name),
-        None => job.name.clone(),
-    };
     let saved = jobs::saved_version(&app.pool, id, job.pinned_commit.as_deref())
         .await
         .map_err(internal)?;
@@ -2219,7 +2213,6 @@ async fn job_file_page(
         section: "jobs",
         job_id: id,
         job_name: job.name,
-        path,
         file_path: job.file_path,
         has_file: saved.is_some(),
         commit: saved
