@@ -2,6 +2,7 @@
 //! this module does everything before and after them, on the run's own blocking thread.
 
 use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,6 +17,7 @@ use crate::git::{self, Fetched};
 use crate::loader::{self, JobFile};
 use crate::log::RunLog;
 use crate::logs;
+use crate::notify::{self, Notifier};
 use crate::params::merge_params;
 use crate::protocol::{CommandEnv, GitInfo, JobStart, Outcome, RunContext, StepEvent};
 use crate::ssh;
@@ -53,14 +55,15 @@ pub fn execute(ctx: &Context, run: &Claimed, cancel: Arc<Cancel>) {
         Ok(_) => Err("max_log_mb must be between 1 and 1024".into()),
         Err(e) => Err(format!("cannot read max_log_mb: {e}")),
     };
+    let mut log: Option<RunLog> = None;
     let (outcome, error) = match log_limit {
         Ok(limit) => match open_log(&job_dir, run.number) {
             Ok(file) => {
-                let mut log =
+                let mut run_log =
                     RunLog::with_limit(Box::new(file), &[], limit).with_broadcast(broadcast);
-                let (outcome, error) = run_job(ctx, &job_dir, run, cancel, &mut log);
-                log.status(&outcome);
-                (outcome, error)
+                let result = run_job(ctx, &job_dir, run, cancel, &mut run_log);
+                log = Some(run_log);
+                result
             }
             Err(e) => (
                 Outcome::Failed,
@@ -78,7 +81,160 @@ pub fn execute(ctx: &Context, run: &Claimed, cancel: Arc<Cancel>) {
     if let Err(e) = finished {
         eprintln!("cannot record run {}: {e}", run.run_id);
     }
+    notify_failure(ctx, run, outcome, error.as_deref(), &job_dir, log.as_mut());
+    if let Some(run_log) = log.as_mut() {
+        run_log.status(&outcome);
+    }
+    drop(log);
     ctx.logs.end(run.run_id);
+}
+
+/// Sends the first-failure-of-a-streak alert, when ntfy is configured and the job allows it.
+fn notify_failure(
+    ctx: &Context,
+    run: &Claimed,
+    outcome: Outcome,
+    error: Option<&str>,
+    job_dir: &Path,
+    mut log: Option<&mut RunLog>,
+) {
+    let status = outcome.to_string();
+    if !notify::is_failure_status(&status) {
+        return;
+    }
+    let ntfy = match ctx.handle.block_on(notify::ntfy_from_settings(&ctx.pool)) {
+        Ok(Some(ntfy)) => ntfy,
+        Ok(None) => return,
+        Err(e) => {
+            warn_notify(&mut log, &format!("cannot read notification settings: {e}"));
+            return;
+        }
+    };
+    let job = match ctx.handle.block_on(jobs::job(&ctx.pool, run.job_id)) {
+        Ok(Some(job)) => job,
+        Ok(None) => return,
+        Err(e) => {
+            warn_notify(
+                &mut log,
+                &format!("cannot read the job for notification: {e}"),
+            );
+            return;
+        }
+    };
+    if !job.notify_on_failure {
+        return;
+    }
+    let folders = match ctx.handle.block_on(jobs::folders(&ctx.pool)) {
+        Ok(folders) => folders,
+        Err(e) => {
+            warn_notify(
+                &mut log,
+                &format!("cannot read folders for notification: {e}"),
+            );
+            return;
+        }
+    };
+    let path = match job.folder_id {
+        Some(folder) => format!("{} / {}", jobs::folder_path(&folders, folder), job.name),
+        None => job.name.clone(),
+    };
+    let previous = match ctx
+        .handle
+        .block_on(runs::previous_outcome(&ctx.pool, job.id, run.run_id))
+    {
+        Ok(previous) => previous,
+        Err(e) => {
+            warn_notify(&mut log, &format!("cannot check the failure streak: {e}"));
+            return;
+        }
+    };
+    if previous.as_deref().is_some_and(notify::is_failure_status) {
+        return;
+    }
+    let base_url = match ctx.handle.block_on(notify::base_url(&ctx.pool)) {
+        Ok(url) => url,
+        Err(e) => {
+            warn_notify(&mut log, &format!("cannot read the base URL: {e}"));
+            return;
+        }
+    };
+    let detail = ctx
+        .handle
+        .block_on(runs::detail(&ctx.pool, run.run_id))
+        .ok()
+        .flatten();
+    let failed_step = detail
+        .as_ref()
+        .and_then(|detail| detail.failed_step.clone());
+    let error = error
+        .map(str::to_owned)
+        .or_else(|| detail.and_then(|detail| detail.error));
+    let log_path = job_dir.join("runs").join(format!("{}.log", run.number));
+    let tail = log_tail(&log_path);
+    let message = notify::failure_message(notify::Failure {
+        path: &path,
+        run_number: run.number,
+        run_id: run.run_id,
+        status: &status,
+        failed_step: failed_step.as_deref(),
+        error: error.as_deref(),
+        log_tail: &tail,
+        base_url: &base_url,
+    });
+    let message = match log.as_deref() {
+        Some(run_log) => notify::mask_message(message, |text| run_log.mask(text)),
+        None => message,
+    };
+    if let Err(e) = ntfy.send(&message) {
+        warn_notify(&mut log, &format!("notification failed: {e}"));
+    }
+}
+
+fn warn_notify(log: &mut Option<&mut RunLog>, text: &str) {
+    match log.as_deref_mut() {
+        Some(log) => {
+            let masked = log.mask(text);
+            log.print_past_cap(&masked);
+        }
+        None => eprintln!("{text}"),
+    }
+}
+
+const LOG_TAIL_BYTES: u64 = 128 * 1024;
+
+fn log_tail(path: &Path) -> Vec<String> {
+    let Ok(mut file) = File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(len) = file.metadata().map(|meta| meta.len()) else {
+        return Vec::new();
+    };
+    let start = len.saturating_sub(LOG_TAIL_BYTES);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut bytes = Vec::new();
+    if file.read_to_end(&mut bytes).is_err() {
+        return Vec::new();
+    }
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if start > 0 {
+        let Some(first_newline) = text.find('\n') else {
+            return Vec::new();
+        };
+        text.drain(..=first_newline);
+    }
+    let mut lines: Vec<String> = logs::parse_lines(&text)
+        .into_iter()
+        .map(|line| strip_log_prefix(&line.text))
+        .collect();
+    let start = lines.len().saturating_sub(10);
+    lines.split_off(start)
+}
+
+fn strip_log_prefix(text: &str) -> String {
+    text.split_once(' ')
+        .map_or_else(|| text.to_string(), |(_, rest)| rest.to_string())
 }
 
 fn open_log(job_dir: &Path, number: i64) -> std::io::Result<File> {
@@ -265,14 +421,34 @@ fn run_job(
         },
         ctx: context(&job, path, run, fetched.commit),
     };
+    let notifier = match handle.block_on(notify::ntfy_from_settings(pool)) {
+        Ok(notifier) => notifier,
+        Err(e) => {
+            log.line(&format!("cannot read notification settings: {e}"));
+            None
+        }
+    };
     let config = RunConfig {
         start,
         timeout: timeout(&job),
         cancel: Arc::clone(&cancel),
         on_step: record_steps(pool.clone(), handle.clone(), run.run_id),
+        on_notify: Box::new(move |message| {
+            let Some(ntfy) = &notifier else {
+                return Ok(());
+            };
+            ntfy.send(&notify::Message {
+                title: "tideci".into(),
+                message: message.to_owned(),
+                priority: notify::DEFAULT_PRIORITY,
+                link: None,
+            })
+        }),
     };
-    let outcome = supervisor::run(config, log);
-    outcome_after_shutdown(outcome, &cancel)
+    let (outcome, run_error) = supervisor::run(config, log);
+    let (outcome, shutdown_error) = outcome_after_shutdown(outcome, &cancel);
+    let error = shutdown_error.or_else(|| run_error.map(|e| log.mask(&e)));
+    (outcome, error)
 }
 
 fn outcome_after_shutdown(outcome: Outcome, cancel: &Cancel) -> (Outcome, Option<String>) {

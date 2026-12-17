@@ -2,7 +2,7 @@
 
 A self-hosted automation and build runner. Jobs are written in Lua, kept in git repos, and run by a Rust daemon. The command is `tide`.
 
-Jobs, runs, live logs, folders, settings, scheduling, and export/import work in the web UI. Notifications and retention cleanup are still planned. See `docs/design.md` for the design, `docs/roadmap.md` for the plan, and `docs/ui-concepts.html` for the UI concepts.
+Jobs, runs, live logs, folders, settings, scheduling, notifications, and export/import work in the web UI. Retention cleanup is still planned. See `docs/design.md` for the design, `docs/roadmap.md` for the plan, and `docs/ui-concepts.html` for the UI concepts.
 
 ![Jobs and folders](docs/screenshots/jobs.png)
 
@@ -64,6 +64,14 @@ Only set `TIDE_TRUST_PROXY=true` when requests can reach tideci only through you
 These settings can also be set in `tideci.toml` in the data folder; environment variables take precedence. The image sets `TIDE_LISTEN` as an environment variable, so `listen` in `tideci.toml` has no effect in the container. The per-job queue cap override is on the job page.
 
 Base URLs must use HTTPS except for localhost development.
+
+## Notifications
+
+Set an ntfy server URL and topic in **Settings** to turn on notifications; the token is optional and stored as a secret. The server needs `curl` on its `PATH` (the base image includes it).
+
+Failure alerts are sent only for the first failure of a streak. A job alerts when a run ends `failed`, `timed_out`, or `config_error`; `cancelled` and `interrupted` runs do not alert. Further failures stay quiet until a run passes. Each alert links to the run and includes the failed step, the error, and the last log lines. Turn off **Notify on failure** on a job to suppress its alerts.
+
+Lua `notify("message")` sends a custom message through the same notifier, even when the job's failure alerts are off. Use **Send test notification** in Settings to check the setup.
 
 ## Maintenance
 

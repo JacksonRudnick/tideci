@@ -97,7 +97,7 @@ fn make_ctx(lua: &Lua, run: &RunContext, params: &BTreeMap<String, String>) -> m
 }
 
 /// Runs the steps in order, stopping at the first failure, then `always` whatever happened.
-fn run(start: &JobStart, job: &Job) -> Outcome {
+fn run(start: &JobStart, job: &Job) -> (Outcome, Option<String>) {
     let (file, params, env, context) = (&start.file, &start.params, &start.env, &start.ctx);
     let shared: SharedStop = Rc::new(RefCell::new(StopState {
         control: Control {
@@ -113,22 +113,23 @@ fn run(start: &JobStart, job: &Job) -> Outcome {
             return match stopped {
                 Some(stop) => {
                     print_past_cap(format!("loading the job file {}", stop.describe()));
-                    stop.outcome()
+                    (stop.outcome(), None)
                 }
                 None => {
                     print_past_cap(format!("cannot start run: {}", loader::lua_error_text(e)));
-                    Outcome::ConfigError
+                    (Outcome::ConfigError, None)
                 }
             };
         }
     };
     if loaded.functions.len() != job.steps.len() {
         print_past_cap("cannot start run: the job file no longer matches its check".into());
-        return Outcome::ConfigError;
+        return (Outcome::ConfigError, None);
     }
 
     let mut outcome = Outcome::Passed;
     let mut failed_step = None;
+    let mut error = None;
     for (step, function) in job.steps.iter().zip(&loaded.functions) {
         stop::check(&shared);
         let stopped = shared.borrow().stopped;
@@ -171,6 +172,7 @@ fn run(start: &JobStart, job: &Job) -> Outcome {
             }
             (None, Err(message)) => {
                 print_past_cap(format!("step `{}` failed: {message}", step.name));
+                error = Some(message);
                 Outcome::Failed
             }
             (None, Ok(())) => Outcome::Passed,
@@ -205,10 +207,11 @@ fn run(start: &JobStart, job: &Job) -> Outcome {
             // A broken `always` never hides a step failure, but it fails a run that passed.
             if outcome == Outcome::Passed {
                 outcome = Outcome::Failed;
+                error = Some(format!("always failed: {message}"));
             }
         }
     }
-    outcome
+    (outcome, error)
 }
 
 /// The `exec-job` entry point: reads the run from stdin, runs it, and reports the outcome on
@@ -236,18 +239,19 @@ pub fn exec_job() {
         print_past_cap("the job process got no run to start".into());
         emit(&FromJob::Status {
             outcome: Outcome::Failed,
+            error: None,
         });
         return;
     };
 
-    let outcome = match loader::load(&start.file) {
+    let (outcome, error) = match loader::load(&start.file) {
         Ok(job) => run(&start, &job),
         Err(errors) => {
-            for error in errors {
+            for error in &errors {
                 print_past_cap(format!("cannot start run: {error}"));
             }
-            Outcome::ConfigError
+            (Outcome::ConfigError, Some(errors.join("\n")))
         }
     };
-    emit(&FromJob::Status { outcome });
+    emit(&FromJob::Status { outcome, error });
 }

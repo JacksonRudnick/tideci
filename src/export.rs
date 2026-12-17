@@ -217,9 +217,18 @@ fn validate_import_settings(settings: &BTreeMap<String, String>) -> Result<(), S
             "retention_days" => {
                 check_setting_range(value, 1, 36500, "retention_days")?;
             }
+            "ntfy_token" => {
+                crate::notify::validate_token(value)
+                    .map_err(|e| format!("Invalid ntfy_token in export file: {e}"))?;
+            }
+            "ntfy_url" | "ntfy_topic" => {}
             _ => {}
         }
     }
+    let ntfy_url = settings.get("ntfy_url").map_or("", String::as_str);
+    let ntfy_topic = settings.get("ntfy_topic").map_or("", String::as_str);
+    crate::notify::validate_settings(ntfy_url, ntfy_topic)
+        .map_err(|e| format!("Invalid ntfy settings in export file: {e}"))?;
     Ok(())
 }
 
@@ -1110,6 +1119,14 @@ mod tests {
         file.jobs[0].timeout_secs = 0;
         let err = hydrate(file, sample_secrets()).unwrap_err();
         assert!(err.to_lowercase().contains("timeout"), "{err}");
+
+        let mut file = sample_file();
+        file.settings
+            .insert("ntfy_url".into(), "ftp://ntfy.sh".into());
+        file.settings
+            .insert("ntfy_topic".into(), "tideci-alerts".into());
+        let err = hydrate(file, sample_secrets()).unwrap_err();
+        assert!(err.contains("ntfy"), "{err}");
     }
 
     #[test]

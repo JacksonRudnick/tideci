@@ -1,3 +1,4 @@
+mod support;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -471,6 +472,10 @@ fn invalid_settings_are_rejected_without_changing_saved_values() {
         (
             "max_concurrent=2&max_log_mb=50&timezone=UTC&base_url=http%3A%2F%2Fexample.com",
             "Use HTTPS, except for localhost development.",
+        ),
+        (
+            "max_concurrent=2&max_log_mb=50&timezone=UTC&base_url=http%3A%2F%2Flocalhost%3A8080&ntfy_url=https%3A%2F%2Fntfy.sh&ntfy_topic=tideci-alerts&ntfy_token=new&clear_ntfy_token=1",
+            "Enter a new ntfy token or clear the saved token, not both.",
         ),
     ];
     for (fields, expected) in cases {
@@ -2477,4 +2482,224 @@ fn job_and_folder_names_cannot_contain_path_syntax() {
     );
     let config = server.request("GET", "/jobs/1/config", &session, "");
     assert!(config.contains("value=\"Build\""), "{config}");
+}
+
+#[test]
+fn notification_settings_validate_save_and_clear_the_token() {
+    let server = Server::start("web_ntfy_settings");
+    let session = server.complete_setup();
+    let base = "base_url=http%3A%2F%2Flocalhost%3A8080&timezone=UTC&max_concurrent=2&max_log_mb=50&retention_days=30";
+    let (page, cookies) = authed_page(&server, &session, "/settings");
+    let token = csrf(&page);
+
+    let refused = server.request(
+        "POST",
+        "/settings",
+        &cookies,
+        &format!("csrf={token}&{base}&ntfy_url=https%3A%2F%2Fntfy.sh"),
+    );
+    assert!(
+        refused.contains("Enter both an ntfy server URL and topic"),
+        "{refused}"
+    );
+    let refused = server.request(
+        "POST",
+        "/settings",
+        &cookies,
+        &format!("csrf={token}&{base}&ntfy_url=ftp%3A%2F%2Fntfy.sh&ntfy_topic=tideci-alerts"),
+    );
+    assert!(refused.contains("http or https"), "{refused}");
+    let refused = server.request(
+        "POST",
+        "/settings",
+        &cookies,
+        &format!("csrf={token}&{base}&ntfy_url=https%3A%2F%2Fntfy.sh&ntfy_topic=bad%2Ftopic"),
+    );
+    assert!(refused.contains("ntfy topic"), "{refused}");
+
+    let saved = server.request(
+        "POST",
+        "/settings",
+        &cookies,
+        &format!(
+            "csrf={token}&{base}&ntfy_url=https%3A%2F%2Fntfy.sh&ntfy_topic=tideci-alerts&ntfy_token=top-secret"
+        ),
+    );
+    assert!(saved.starts_with("HTTP/1.1 200"), "{saved}");
+    assert!(
+        !saved.contains("top-secret"),
+        "token leaked into the page: {saved}"
+    );
+    assert!(saved.contains("Saved; leave blank to keep"), "{saved}");
+
+    let token_row: (String, i64) = tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let pool = sqlx::SqlitePool::connect(&format!(
+            "sqlite:{}",
+            server.data.join("tideci.db").display()
+        ))
+        .await
+        .unwrap();
+        let value: String =
+            sqlx::query_scalar("SELECT value FROM settings WHERE key = 'ntfy_token'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let secret: i64 =
+            sqlx::query_scalar("SELECT is_secret FROM settings WHERE key = 'ntfy_token'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        (value, secret)
+    });
+    assert_eq!(token_row, ("top-secret".to_string(), 1));
+
+    let (page, cookies) = authed_page(&server, &session, "/settings");
+    let token = csrf(&page);
+    let saved = server.request(
+        "POST",
+        "/settings",
+        &cookies,
+        &format!(
+            "csrf={token}&{base}&ntfy_url=https%3A%2F%2Fntfy.sh&ntfy_topic=tideci-alerts&ntfy_token="
+        ),
+    );
+    assert!(saved.starts_with("HTTP/1.1 200"), "{saved}");
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let pool = sqlx::SqlitePool::connect(&format!(
+            "sqlite:{}",
+            server.data.join("tideci.db").display()
+        ))
+        .await
+        .unwrap();
+        let value: String =
+            sqlx::query_scalar("SELECT value FROM settings WHERE key = 'ntfy_token'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(value, "top-secret");
+    });
+
+    let (page, cookies) = authed_page(&server, &session, "/settings");
+    let token = csrf(&page);
+    let disabled = server.request(
+        "POST",
+        "/settings",
+        &cookies,
+        &format!("csrf={token}&{base}&ntfy_url=&ntfy_topic=&ntfy_token="),
+    );
+    assert!(disabled.starts_with("HTTP/1.1 200"), "{disabled}");
+    assert!(
+        disabled.contains("Saved; leave blank to keep"),
+        "{disabled}"
+    );
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let pool = sqlx::SqlitePool::connect(&format!(
+            "sqlite:{}",
+            server.data.join("tideci.db").display()
+        ))
+        .await
+        .unwrap();
+        let url: Option<String> =
+            sqlx::query_scalar("SELECT value FROM settings WHERE key = 'ntfy_url'")
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
+        let topic: Option<String> =
+            sqlx::query_scalar("SELECT value FROM settings WHERE key = 'ntfy_topic'")
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
+        let token_value: String =
+            sqlx::query_scalar("SELECT value FROM settings WHERE key = 'ntfy_token'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(url, None);
+        assert_eq!(topic, None);
+        assert_eq!(token_value, "top-secret");
+    });
+    let (page, cookies) = authed_page(&server, &session, "/settings");
+    let token = csrf(&page);
+    let restored = server.request(
+        "POST",
+        "/settings",
+        &cookies,
+        &format!(
+            "csrf={token}&{base}&ntfy_url=https%3A%2F%2Fntfy.sh&ntfy_topic=tideci-alerts&ntfy_token="
+        ),
+    );
+    assert!(restored.starts_with("HTTP/1.1 200"), "{restored}");
+
+    let (page, cookies) = authed_page(&server, &session, "/settings");
+    let token = csrf(&page);
+    let cleared = server.request(
+        "POST",
+        "/settings",
+        &cookies,
+        &format!(
+            "csrf={token}&{base}&ntfy_url=https%3A%2F%2Fntfy.sh&ntfy_topic=tideci-alerts&clear_ntfy_token=1"
+        ),
+    );
+    assert!(cleared.starts_with("HTTP/1.1 200"), "{cleared}");
+    assert!(!cleared.contains("Saved; leave blank to keep"), "{cleared}");
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let pool = sqlx::SqlitePool::connect(&format!(
+            "sqlite:{}",
+            server.data.join("tideci.db").display()
+        ))
+        .await
+        .unwrap();
+        let value: Option<String> =
+            sqlx::query_scalar("SELECT value FROM settings WHERE key = 'ntfy_token'")
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
+        assert_eq!(value, None);
+    });
+}
+
+#[test]
+fn test_notification_button_uses_saved_settings() {
+    let server = Server::start("web_ntfy_test");
+    let session = server.complete_setup();
+    let (page, cookies) = authed_page(&server, &session, "/settings");
+    let token = csrf(&page);
+    let refused = server.request(
+        "POST",
+        "/settings/test-notify",
+        &cookies,
+        &format!("csrf={token}"),
+    );
+    assert!(
+        refused.contains("Configure an ntfy server URL and topic first."),
+        "{refused}"
+    );
+
+    let ntfy = support::FakeNtfy::start();
+    let saved = server.request(
+        "POST",
+        "/settings",
+        &cookies,
+        &format!(
+            "csrf={token}&base_url=http%3A%2F%2Flocalhost%3A8080&timezone=UTC&max_concurrent=2&max_log_mb=50&retention_days=30&ntfy_url={}&ntfy_topic=tideci-alerts",
+            enc(&ntfy.url)
+        ),
+    );
+    assert!(saved.starts_with("HTTP/1.1 200"), "{saved}");
+    let sent = server.request(
+        "POST",
+        "/settings/test-notify",
+        &cookies,
+        &format!("csrf={token}"),
+    );
+    assert!(sent.contains("Test notification sent."), "{sent}");
+    let requests = ntfy.wait_for(1);
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].path, "/tideci-alerts");
+    assert_eq!(
+        requests[0].header("Title"),
+        Some("tideci: test notification")
+    );
+    assert_eq!(requests[0].header("Priority"), Some("3"));
+    assert_eq!(requests[0].body, "This is a test notification from tideci.");
 }

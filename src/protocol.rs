@@ -110,6 +110,8 @@ pub enum FromJob {
     Line { text: String },
     /// A line that must print even past the log cap, such as a failure.
     Force { text: String },
+    /// A custom notification from Lua's `notify(message)`.
+    Notify { text: String },
     /// A command started in its own process group, which the supervisor must kill if it has to
     /// end the run without the job's help.
     GroupStarted { group: i32 },
@@ -121,8 +123,11 @@ pub enum FromJob {
     StepEnded { name: String, outcome: Outcome },
     /// The steps have finished and `always` is about to run.
     StepsDone,
-    /// The last message: the final outcome.
-    Status { outcome: Outcome },
+    /// The last message: the final outcome and, if any, the step or always error.
+    Status {
+        outcome: Outcome,
+        error: Option<String>,
+    },
 }
 
 /// A step starting or finishing, as the caller of a run sees it.

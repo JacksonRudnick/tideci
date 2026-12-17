@@ -43,4 +43,4 @@ What M15 added and how it was checked. For user-facing setup, see the README.
 - No registry publishing or GitHub Actions image workflow; compose builds locally.
 - amd64 was build-checked only, not smoke-run.
 - Screenshots are light theme because the current UI has no dark theme.
-- Notifications and retention cleanup remain open milestones.
+- Retention cleanup remains an open milestone.

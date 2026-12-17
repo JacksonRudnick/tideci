@@ -224,7 +224,7 @@ pub async fn set_fetch_warning(pool: &SqlitePool, run_id: i64, warning: &str) ->
     Ok(())
 }
 
-/// Ends a run with its final status. `error` explains a run that failed before its steps.
+/// Ends a run with its final status. `error` explains a failure before or during the steps.
 pub async fn finish(
     pool: &SqlitePool,
     run_id: i64,
@@ -420,6 +420,25 @@ pub async fn running_count(pool: &SqlitePool, job_id: i64) -> Result<i64> {
     .fetch_one(pool)
     .await?;
     Ok(count)
+}
+
+/// The last decisive outcome before `run_id`: passed or a failure. Cancelled, interrupted and
+/// skipped runs are ignored, so they neither break nor extend a failure streak.
+pub async fn previous_outcome(
+    pool: &SqlitePool,
+    job_id: i64,
+    run_id: i64,
+) -> Result<Option<String>> {
+    let status: Option<String> = sqlx::query_scalar(
+        "SELECT status FROM runs
+         WHERE job_id = ? AND id < ? AND status IN ('passed','failed','timed_out','config_error')
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(job_id)
+    .bind(run_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(status)
 }
 
 /// The status of a run, or nothing if there is no such run.

@@ -32,6 +32,7 @@ use crate::export;
 use crate::lifecycle::{self, Context};
 use crate::log::utc_timestamp;
 use crate::logs::{self, LogLine};
+use crate::notify::{self, Notifier};
 use crate::scheduler;
 use crate::ssh;
 
@@ -118,6 +119,7 @@ struct SettingsPage<'a> {
     imported: bool,
     settings: Settings,
     ssh_public_key: String,
+    notice: &'a str,
 }
 
 #[derive(Clone, Deserialize)]
@@ -127,6 +129,16 @@ struct Settings {
     max_concurrent: String,
     max_log_mb: String,
     retention_days: String,
+    #[serde(default)]
+    ntfy_url: String,
+    #[serde(default)]
+    ntfy_topic: String,
+    #[serde(default)]
+    ntfy_token: String,
+    #[serde(default)]
+    clear_ntfy_token: Option<String>,
+    #[serde(skip)]
+    ntfy_token_saved: bool,
 }
 
 impl Default for Settings {
@@ -137,6 +149,11 @@ impl Default for Settings {
             max_concurrent: "2".into(),
             max_log_mb: "50".into(),
             retention_days: "30".into(),
+            ntfy_url: String::new(),
+            ntfy_topic: String::new(),
+            ntfy_token: String::new(),
+            clear_ntfy_token: None,
+            ntfy_token_saved: false,
         }
     }
 }
@@ -213,6 +230,7 @@ pub async fn router(
         .route("/login", get(login_page).post(login))
         .route("/logout", post(logout))
         .route("/settings", get(settings_page).post(save_settings))
+        .route("/settings/test-notify", post(test_notify))
         .route("/settings/export", post(export_settings))
         .route("/import", post(import_submit))
         .route("/import/{token}", get(import_preview))
@@ -310,10 +328,9 @@ fn cookie_is_secure(base_url: Option<&str>, headers: &HeaderMap, trust_proxy: bo
     )
 }
 
-async fn stored_base_url(pool: &SqlitePool) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT value FROM settings WHERE key = 'base_url'")
-        .fetch_optional(pool)
-        .await
+async fn stored_base_url(pool: &SqlitePool) -> Result<Option<String>, String> {
+    let url = notify::base_url(pool).await?;
+    Ok((!url.is_empty()).then_some(url))
 }
 
 fn secure_request(headers: &HeaderMap, trust_proxy: bool) -> bool {
@@ -584,6 +601,13 @@ fn validate_settings(settings: &mut Settings) -> Result<(), String> {
             return Err(format!("{name} must be between 1 and {max}."));
         }
     }
+    let (url, topic) = notify::validate_settings(&settings.ntfy_url, &settings.ntfy_topic)?;
+    settings.ntfy_url = url;
+    settings.ntfy_topic = topic;
+    settings.ntfy_token = notify::validate_token(&settings.ntfy_token)?;
+    if settings.clear_ntfy_token.is_some() && !settings.ntfy_token.is_empty() {
+        return Err("Enter a new ntfy token or clear the saved token, not both.".into());
+    }
     Ok(())
 }
 
@@ -685,7 +709,7 @@ async fn hash_async(password: String) -> Result<String, StatusCode> {
 
 async fn settings_values(pool: &SqlitePool) -> Result<Settings, sqlx::Error> {
     let mut settings = Settings::default();
-    for row in sqlx::query("SELECT key, value FROM settings WHERE key IN ('base_url','timezone','max_concurrent','max_log_mb','retention_days')").fetch_all(pool).await? {
+    for row in sqlx::query("SELECT key, value FROM settings WHERE key IN ('base_url','timezone','max_concurrent','max_log_mb','retention_days','ntfy_url','ntfy_topic','ntfy_token')").fetch_all(pool).await? {
         let key: String = row.try_get("key")?;
         let value: String = row.try_get("value")?;
         match key.as_str() {
@@ -694,6 +718,9 @@ async fn settings_values(pool: &SqlitePool) -> Result<Settings, sqlx::Error> {
             "max_concurrent" => settings.max_concurrent = value,
             "max_log_mb" => settings.max_log_mb = value,
             "retention_days" => settings.retention_days = value,
+            "ntfy_url" => settings.ntfy_url = value,
+            "ntfy_topic" => settings.ntfy_topic = value,
+            "ntfy_token" => settings.ntfy_token_saved = !value.trim().is_empty(),
             _ => {}
         }
     }
@@ -713,6 +740,40 @@ async fn write_settings(
     ] {
         sqlx::query("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
             .bind(key).bind(value).execute(&mut **tx).await?;
+    }
+    Ok(())
+}
+
+async fn write_ntfy_settings(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    settings: &Settings,
+) -> Result<(), sqlx::Error> {
+    for (key, value) in [
+        ("ntfy_url", &settings.ntfy_url),
+        ("ntfy_topic", &settings.ntfy_topic),
+    ] {
+        if value.trim().is_empty() {
+            sqlx::query("DELETE FROM settings WHERE key = ?")
+                .bind(key)
+                .execute(&mut **tx)
+                .await?;
+        } else {
+            sqlx::query("INSERT INTO settings (key, value, is_secret) VALUES (?, ?, 0) ON CONFLICT(key) DO UPDATE SET value = excluded.value, is_secret = 0")
+                .bind(key)
+                .bind(value)
+                .execute(&mut **tx)
+                .await?;
+        }
+    }
+    if settings.clear_ntfy_token.is_some() {
+        sqlx::query("DELETE FROM settings WHERE key = 'ntfy_token'")
+            .execute(&mut **tx)
+            .await?;
+    } else if !settings.ntfy_token.trim().is_empty() {
+        sqlx::query("INSERT INTO settings (key, value, is_secret) VALUES ('ntfy_token', ?, 1) ON CONFLICT(key) DO UPDATE SET value = excluded.value, is_secret = 1")
+            .bind(settings.ntfy_token.trim())
+            .execute(&mut **tx)
+            .await?;
     }
     Ok(())
 }
@@ -989,6 +1050,7 @@ async fn settings_page(
             imported,
             settings,
             ssh_public_key,
+            notice: "",
         })
     })
     .await
@@ -1007,7 +1069,9 @@ async fn save_settings(
         return Ok(Redirect::to("/login").into_response());
     }
     check_csrf(&app, &headers, &form.csrf)?;
+    let previous = settings_values(&app.pool).await.map_err(internal)?;
     if let Err(error) = validate_settings(&mut form.settings) {
+        form.settings.ntfy_token_saved = previous.ntfy_token_saved;
         let ssh_public_key = ssh::public_key(&app.data_dir).unwrap_or_default();
         return render(SettingsPage {
             csrf: &form.csrf,
@@ -1017,11 +1081,21 @@ async fn save_settings(
             imported: false,
             settings: form.settings,
             ssh_public_key,
+            notice: "",
         });
     }
-    let previous = settings_values(&app.pool).await.map_err(internal)?;
+    let token_saved = if form.settings.clear_ntfy_token.is_some() {
+        false
+    } else if !form.settings.ntfy_token.is_empty() {
+        true
+    } else {
+        previous.ntfy_token_saved
+    };
     let mut tx = app.pool.begin().await.map_err(internal)?;
     write_settings(&mut tx, &form.settings)
+        .await
+        .map_err(internal)?;
+    write_ntfy_settings(&mut tx, &form.settings)
         .await
         .map_err(internal)?;
     tx.commit().await.map_err(internal)?;
@@ -1030,6 +1104,9 @@ async fn save_settings(
             .await
             .map_err(internal)?;
     }
+    form.settings.ntfy_token.clear();
+    form.settings.clear_ntfy_token = None;
+    form.settings.ntfy_token_saved = token_saved;
     let ssh_public_key = ssh::public_key(&app.data_dir).unwrap_or_default();
     let response = render(SettingsPage {
         csrf: &form.csrf,
@@ -1039,8 +1116,58 @@ async fn save_settings(
         imported: false,
         settings: form.settings,
         ssh_public_key,
+        notice: "",
     })?;
     refresh_session_cookie(&app, &headers, response).await
+}
+
+async fn test_notify(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Form(form): Form<CsrfForm>,
+) -> WebResult {
+    if let Some(redirect) = gate(&app, &headers).await? {
+        return Ok(redirect);
+    }
+    check_csrf(&app, &headers, &form.csrf)?;
+    let result = send_test_notification(&app).await;
+    let (error, notice) = match result {
+        Ok(()) => (String::new(), "Test notification sent.".to_string()),
+        Err(e) => (e, String::new()),
+    };
+    let settings = settings_values(&app.pool).await.map_err(internal)?;
+    let ssh_public_key = ssh::public_key(&app.data_dir).unwrap_or_default();
+    csrf_page(&app, &headers, move |csrf| {
+        render(SettingsPage {
+            csrf,
+            section: "settings",
+            error: &error,
+            saved: false,
+            imported: false,
+            settings,
+            ssh_public_key,
+            notice: &notice,
+        })
+    })
+    .await
+}
+
+async fn send_test_notification(app: &App) -> Result<(), String> {
+    let Some(ntfy) = notify::ntfy_from_settings(&app.pool).await? else {
+        return Err("Configure an ntfy server URL and topic first.".into());
+    };
+    let base_url = notify::base_url(&app.pool).await?;
+    let link =
+        (!base_url.trim().is_empty()).then(|| format!("{}/", base_url.trim_end_matches('/')));
+    let message = notify::Message {
+        title: "tideci: test notification".into(),
+        message: "This is a test notification from tideci.".into(),
+        priority: notify::DEFAULT_PRIORITY,
+        link,
+    };
+    tokio::task::spawn_blocking(move || ntfy.send(&message))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 async fn refresh_session_cookie(app: &App, headers: &HeaderMap, response: Response) -> WebResult {
@@ -1093,6 +1220,7 @@ async fn render_settings_message(
         imported,
         settings,
         ssh_public_key,
+        notice: "",
     })
 }
 

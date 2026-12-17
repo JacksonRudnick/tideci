@@ -336,12 +336,13 @@ A scheduled trigger over the queue cap is recorded directly as `skipped` and nev
 ## 9. Notifications
 
 - A `Notifier` trait with one method: send `{ title, message, priority, link }`.
-- v1 backend: **ntfy**, optional. Settings: server URL, topic, optional token (secret). If it's not configured, nothing is sent.
-- Configured once, globally.
+- v1 backend: **ntfy**, optional. Settings: server URL, topic, optional token (secret). The URL may be http or https; the topic is up to 64 letters, numbers, dashes or underscores. Blank token keeps the saved one; a "Clear saved token" checkbox removes it. If URL or topic is empty, nothing is sent.
+- Configured once, globally. The Settings page has a "Send test notification" button that uses the saved settings.
 - Per-job "notify on failure" checkbox, on by default.
-- **Failure alert:** sent only for the **first failure of a streak**. Further consecutive failures stay quiet until a run passes. Contents: job path and name, run number, failed step, error message, the last ~10 log lines, and a link (needs the base URL).
+- **Failure alert:** sent only for the **first failure of a streak**. Only `failed`, `timed_out`, and `config_error` alert; `cancelled`, `interrupted`, and `skipped` never alert. Only a `passed` run resets the streak; the other non-failure outcomes leave it unchanged. Further consecutive failures stay quiet until a run passes. Contents: job path and name, run number, status, failed step, error message, the last ~10 log lines, and a link (needs the base URL). The title is `tideci: <job path> <status>`. ntfy gets `Title`, `Priority` (3), optional `Click`, and an optional `Authorization: Bearer` token.
+- The alert is sent after the final status is recorded. If sending fails, one masked warning line is written to the run log and the run status is unchanged.
 - There is no recovery alert.
-- Lua `notify()` sends custom messages through the same notifier.
+- Lua `notify(message)` logs a masked `notify:` line and sends a custom message through the same notifier, ignoring the per-job failure checkbox. A failed send logs a warning and does not fail the step.
 
 ---
 
@@ -376,7 +377,7 @@ Navigation is a sidebar with **Overview**, **Running**, **Jobs**, and **Settings
 - **Running:** active runs and queued jobs. Each active entry shows the current step, elapsed time, a link to the live log, and Cancel.
 - **Run page:** step list with statuses, live or finished log, params used, a "view job file" link, and a diff against the previous version. The log follows new output and pauses when the user scrolls up, with a Resume following control.
 - **Workspace browser:** read-only tree and text file viewer. Every requested path is resolved (including `..` and symlinks) and must stay inside the job's `workspace/`. Text files only, capped at 1 MiB; larger files show only their size, binary files show "binary file". Files are shown as written, with no secret masking.
-- **Settings:** base URL, SSH public key, timezone, max concurrent runs, max log size, retention, export, and import. The timezone is used for scheduling; retention cleanup is not built yet. Future: ntfy, known hosts.
+- **Settings:** base URL, SSH public key, timezone, max concurrent runs, max log size, retention, ntfy, export, and import. The timezone is used for scheduling; retention cleanup is not built yet. Future: known hosts.
 
 ---
 
@@ -529,7 +530,7 @@ Uses sqlx, WAL mode, and numbered migration files.
 
 ## 13. Module layout
 
-As built after M14. Notifications and retention are still to come.
+As built after M11. Retention is still to come.
 
 ```
 src/
@@ -544,6 +545,7 @@ src/
   log.rs             run log: numbering, timestamps, masking, size cap
   logs.rs            live run log broadcast registry and numbered log reading
   mask.rs            secret masking
+  notify.rs          Notifier trait, ntfy through curl, notification settings validation
   protocol.rs        messages between supervisor and job process, outcomes
   runner.rs          the job process: loads and runs the Lua steps
   globals.rs         cmd, log and notify inside a step
@@ -569,7 +571,7 @@ src/
 templates/            Askama templates, CSS, and small page scripts
 ```
 
-Not yet built: log retention and `notify/`.
+Not yet built: log retention.
 
 ## 14. Build order
 

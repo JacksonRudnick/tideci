@@ -181,12 +181,13 @@ pub fn run() {
                 ctx: local_context(path),
             };
             let mut log = RunLog::new(Box::new(io::stdout()), &secret_values);
-            let outcome = supervisor::run(
+            let (outcome, _error) = supervisor::run(
                 RunConfig {
                     start,
                     timeout,
                     cancel,
                     on_step: Box::new(|_| {}),
+                    on_notify: Box::new(|_| Ok(())),
                 },
                 &mut log,
             );

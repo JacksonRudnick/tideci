@@ -11,6 +11,7 @@ mod loader;
 mod log;
 mod logs;
 mod mask;
+mod notify;
 mod params;
 mod poll;
 mod process;

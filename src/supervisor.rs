@@ -24,24 +24,60 @@ const STEP_GRACE: Duration = Duration::from_secs(5);
 /// Extra time past `always`'s own grace, before the job process is killed as a last resort.
 const KILL_SLACK: Duration = Duration::from_secs(5);
 
+pub type NotifyHandler = Box<dyn FnMut(&str) -> Result<(), String> + Send>;
+
 /// Everything a run needs from its caller, besides the log.
 pub struct RunConfig {
     pub start: JobStart,
     pub timeout: Duration,
     pub cancel: Arc<Cancel>,
     pub on_step: Box<dyn FnMut(StepEvent) + Send>,
+    pub on_notify: NotifyHandler,
 }
 
 /// Runs a job, stopping it at `timeout` or when `cancel` is requested. The caller prints the
 /// final status line.
-pub fn run(config: RunConfig, log: &mut RunLog) -> Outcome {
+pub fn run(config: RunConfig, log: &mut RunLog) -> (Outcome, Option<String>) {
     let RunConfig {
         start,
         timeout,
         cancel,
         mut on_step,
+        on_notify,
     } = config;
-    supervise(start, log, timeout, &cancel, &mut *on_step)
+    let (notify_tx, notify_rx) = mpsc::channel::<String>();
+    let (done_tx, done_rx) = mpsc::channel::<Result<(), String>>();
+    let worker = thread::spawn(move || {
+        let mut on_notify = on_notify;
+        for text in notify_rx {
+            let result = on_notify(&text);
+            if done_tx.send(result).is_err() {
+                break;
+            }
+        }
+    });
+    let (outcome, error) = supervise(
+        start,
+        log,
+        timeout,
+        &cancel,
+        &mut *on_step,
+        &notify_tx,
+        &done_rx,
+    );
+    drop(notify_tx);
+    let _ = worker.join();
+    log_notify_results(&done_rx, log);
+    (outcome, error)
+}
+
+fn log_notify_results(rx: &mpsc::Receiver<Result<(), String>>, log: &mut RunLog) {
+    while let Ok(result) = rx.try_recv() {
+        if let Err(e) = result {
+            let warning = log.mask(&format!("notify failed: {e}"));
+            log.print_past_cap(&warning);
+        }
+    }
 }
 
 /// Starts the job process and follows it to the end, killing it if it will not stop.
@@ -51,12 +87,14 @@ fn supervise(
     timeout: Duration,
     cancel: &Cancel,
     on_step: &mut dyn FnMut(StepEvent),
-) -> Outcome {
+    notify_tx: &mpsc::Sender<String>,
+    notify_done: &mpsc::Receiver<Result<(), String>>,
+) -> (Outcome, Option<String>) {
     let mut child = match spawn_job() {
         Ok(child) => child,
         Err(e) => {
             log.print_past_cap(&format!("cannot start the job process: {e}"));
-            return Outcome::Failed;
+            return (Outcome::Failed, None);
         }
     };
     let mut stdin = child.stdin.take().expect("job stdin is piped");
@@ -90,6 +128,7 @@ fn supervise(
     let mut stop: Option<(Stop, Instant)> = None;
     let mut killed = false;
     loop {
+        log_notify_results(notify_done, log);
         if stop.is_none() {
             let reason = if Instant::now() >= deadline {
                 Some(Stop::TimedOut)
@@ -125,7 +164,7 @@ fn supervise(
             let until = Instant::now() + DRAIN;
             while Instant::now() < until {
                 match poll(&rx) {
-                    Polled::Item(event) => state.handle(event, log, on_step),
+                    Polled::Item(event) => state.handle(event, log, on_step, notify_tx),
                     Polled::Idle => {}
                     Polled::Closed => break,
                 }
@@ -134,14 +173,15 @@ fn supervise(
             break;
         }
         match poll(&rx) {
-            Polled::Item(event) => state.handle(event, log, on_step),
+            Polled::Item(event) => state.handle(event, log, on_step, notify_tx),
             Polled::Idle => {}
             Polled::Closed => break,
         }
     }
     let exit = child.wait();
+    log_notify_results(notify_done, log);
 
-    match (state.status, state.forced, stop, killed) {
+    let outcome = match (state.status, state.forced, stop, killed) {
         (Some(outcome), _, _, _) => outcome,
         (None, true, _, _) => Outcome::Cancelled,
         (None, false, Some((reason, _)), _) => reason.outcome(),
@@ -151,7 +191,8 @@ fn supervise(
             log.print_past_cap(&format!("the job process ended unexpectedly ({how})"));
             Outcome::Failed
         }
-    }
+    };
+    (outcome, state.error)
 }
 
 /// What the supervisor has learned from the job's events.
@@ -159,22 +200,39 @@ fn supervise(
 struct JobState {
     steps_done: Option<Instant>,
     status: Option<Outcome>,
+    error: Option<String>,
     /// The process groups of the commands running now.
     groups: Vec<i32>,
     forced: bool,
 }
 
 impl JobState {
-    fn handle(&mut self, event: FromJob, log: &mut RunLog, on_step: &mut dyn FnMut(StepEvent)) {
+    fn handle(
+        &mut self,
+        event: FromJob,
+        log: &mut RunLog,
+        on_step: &mut dyn FnMut(StepEvent),
+        notify_tx: &mpsc::Sender<String>,
+    ) {
         match event {
             FromJob::Line { text } => log.line(&text),
             FromJob::Force { text } => log.print_past_cap(&text),
+            FromJob::Notify { text } => {
+                let masked = log.mask(&text);
+                log.line(&format!("notify: {masked}"));
+                if notify_tx.send(masked).is_err() {
+                    log.print_past_cap("notify failed: the notification worker stopped");
+                }
+            }
             FromJob::GroupStarted { group } => self.groups.push(group),
             FromJob::GroupEnded { group } => self.groups.retain(|g| *g != group),
             FromJob::StepStarted { name } => on_step(StepEvent::Started(name)),
             FromJob::StepEnded { name, outcome } => on_step(StepEvent::Ended { name, outcome }),
             FromJob::StepsDone => self.steps_done = Some(Instant::now()),
-            FromJob::Status { outcome } => self.status = Some(outcome),
+            FromJob::Status { outcome, error } => {
+                self.status = Some(outcome);
+                self.error = error;
+            }
         }
     }
 }

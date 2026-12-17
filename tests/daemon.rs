@@ -1,6 +1,8 @@
 //! Black-box tests for `tide serve` running queued runs, using a local bare git repo for the job
 //! file. Each test gets its own data folder and repo.
 
+mod support;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output};
@@ -1213,5 +1215,510 @@ fn a_secret_in_a_fetch_error_is_masked_on_the_run_and_in_the_log() {
     assert!(!line.contains("hunter2-token"), "{line}");
     assert!(line.contains("***"), "{line}");
     assert!(!log_of(&data, 1, number).contains("hunter2-token"));
+    drop(daemon);
+}
+
+fn set_settings(data: &Path, pairs: &[(&str, &str)]) {
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let pool =
+            sqlx::SqlitePool::connect(&format!("sqlite:{}", data.join("tideci.db").display()))
+                .await
+                .unwrap();
+        for (key, value) in pairs {
+            let secret = i64::from(*key == "ntfy_token");
+            sqlx::query(
+                "INSERT INTO settings (key, value, is_secret) VALUES (?, ?, ?)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, is_secret = excluded.is_secret",
+            )
+            .bind(key)
+            .bind(value)
+            .bind(secret)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    });
+}
+
+fn configure_ntfy(data: &Path, ntfy: &support::FakeNtfy, token: Option<&str>) {
+    let mut pairs = vec![
+        ("ntfy_url", ntfy.url.as_str()),
+        ("ntfy_topic", "tideci-alerts"),
+        ("base_url", "https://tide.example.com"),
+    ];
+    if let Some(token) = token {
+        pairs.push(("ntfy_token", token));
+    }
+    set_settings(data, &pairs);
+}
+
+#[test]
+fn a_failure_sends_one_alert_with_details_then_stays_quiet_until_a_pass() {
+    let failing = r#"return {
+  params = { secret = "default" },
+  steps = {
+    { name = "broken", run = function(ctx)
+        log("starting the build")
+        log("token is " .. ctx.params.secret)
+        error("boom")
+      end },
+  },
+}
+"#;
+    let (root, url) = setup("notify_failure", failing);
+    let data = root.join("data");
+    assert!(
+        dev(&data, &["create-job", "sites/game", "--repo", &url])
+            .status
+            .success()
+    );
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let pool =
+            sqlx::SqlitePool::connect(&format!("sqlite:{}", data.join("tideci.db").display()))
+                .await
+                .unwrap();
+        sqlx::query(
+            "INSERT INTO job_param_overrides (job_id, name, value, is_secret) VALUES (1, 'secret', 's3cret', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    });
+    let ntfy = support::FakeNtfy::start();
+    configure_ntfy(&data, &ntfy, Some("ntfy-token"));
+    let daemon = Daemon::start(&data);
+
+    let number = queue(&data, "sites/game");
+    assert!(wait_for_run(&data, "sites/game", number).contains(" failed "));
+    let requests = ntfy.wait_for(1);
+    let request = &requests[0];
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.path, "/tideci-alerts");
+    assert_eq!(request.header("Title"), Some("tideci: sites / game failed"));
+    assert_eq!(request.header("Priority"), Some("3"));
+    assert_eq!(
+        request.header("Click"),
+        Some("https://tide.example.com/runs/1")
+    );
+    assert_eq!(request.header("Authorization"), Some("Bearer ntfy-token"));
+    for expected in [
+        "Job: sites / game",
+        "Run: #1",
+        "Status: failed",
+        "Failed step: broken",
+        "Error: runtime error: tide.lua:7: boom",
+        "starting the build",
+        "token is ***",
+        "https://tide.example.com/runs/1",
+    ] {
+        assert!(
+            request.body.contains(expected),
+            "missing {expected}: {}",
+            request.body
+        );
+    }
+    assert!(!request.body.contains("s3cret"), "{}", request.body);
+    assert!(!request.body.contains("status: failed"), "{}", request.body);
+
+    let second = queue(&data, "sites/game");
+    assert!(wait_for_run(&data, "sites/game", second).contains(" failed "));
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        ntfy.requests().len(),
+        1,
+        "second consecutive failure must stay quiet"
+    );
+
+    push(
+        &root,
+        "tide.lua",
+        b"return { steps = { { name = \"ok\", run = { \"true\" } } } }\n",
+    );
+    let third = queue(&data, "sites/game");
+    assert!(wait_for_run(&data, "sites/game", third).contains(" passed "));
+
+    push(&root, "tide.lua", failing.as_bytes());
+    let fourth = queue(&data, "sites/game");
+    assert!(wait_for_run(&data, "sites/game", fourth).contains(" failed "));
+    let requests = ntfy.wait_for(2);
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].body.contains("Run: #4"), "{}", requests[1].body);
+    drop(daemon);
+}
+
+#[test]
+fn a_config_error_sends_an_alert() {
+    let (root, url) = setup("notify_config", "return { steps = { { name = \"a\" } } }\n");
+    let data = root.join("data");
+    assert!(
+        dev(&data, &["create-job", "game", "--repo", &url])
+            .status
+            .success()
+    );
+    let ntfy = support::FakeNtfy::start();
+    configure_ntfy(&data, &ntfy, None);
+    let daemon = Daemon::start(&data);
+
+    let number = queue(&data, "game");
+    assert!(wait_for_run(&data, "game", number).contains(" config_error "));
+    let requests = ntfy.wait_for(1);
+    assert_eq!(
+        requests[0].header("Title"),
+        Some("tideci: game config_error")
+    );
+    assert!(
+        requests[0].body.contains("Status: config_error"),
+        "{}",
+        requests[0].body
+    );
+    assert!(
+        requests[0].body.contains("run must be a function"),
+        "{}",
+        requests[0].body
+    );
+    assert!(
+        !requests[0].body.contains("Failed step:"),
+        "{}",
+        requests[0].body
+    );
+    assert_eq!(
+        requests[0].header("Click"),
+        Some("https://tide.example.com/runs/1")
+    );
+    drop(daemon);
+}
+
+#[test]
+fn cancelled_and_interrupted_runs_do_not_alert() {
+    let (root, url) = setup("notify_cancel", &SLEEPER.replace("sleep 100", "sleep 271"));
+    let data = root.join("data");
+    assert!(
+        dev(&data, &["create-job", "game", "--repo", &url])
+            .status
+            .success()
+    );
+    let ntfy = support::FakeNtfy::start();
+    configure_ntfy(&data, &ntfy, None);
+    let daemon = Daemon::start(&data);
+
+    let number = queue(&data, "game");
+    wait_for_status(&data, "game", number, "running");
+    assert!(
+        dev(&data, &["cancel", &number.to_string()])
+            .status
+            .success()
+    );
+    wait_for_status(&data, "game", number, "cancelled");
+    thread::sleep(Duration::from_millis(500));
+    assert!(ntfy.requests().is_empty(), "cancelled run must not alert");
+
+    let (root2, url2) = setup(
+        "notify_interrupt",
+        &SLEEPER.replace("sleep 100", "sleep 272"),
+    );
+    let data2 = root2.join("data");
+    assert!(
+        dev(&data2, &["create-job", "game", "--repo", &url2])
+            .status
+            .success()
+    );
+    let ntfy2 = support::FakeNtfy::start();
+    configure_ntfy(&data2, &ntfy2, None);
+    let mut first = Daemon::start(&data2);
+    let number = queue(&data2, "game");
+    wait_for_status(&data2, "game", number, "running");
+    stop_with(&mut first, libc::SIGKILL);
+    let _second = Daemon::start(&data2);
+    wait_for_status(&data2, "game", number, "interrupted");
+    thread::sleep(Duration::from_millis(500));
+    assert!(
+        ntfy2.requests().is_empty(),
+        "interrupted run must not alert"
+    );
+    drop(daemon);
+}
+
+#[test]
+fn notify_on_failure_off_suppresses_failure_alerts() {
+    let (root, url) = setup(
+        "notify_off",
+        "return { steps = { { name = \"bad\", run = { \"false\" } } } }\n",
+    );
+    let data = root.join("data");
+    assert!(
+        dev(&data, &["create-job", "game", "--repo", &url])
+            .status
+            .success()
+    );
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let pool =
+            sqlx::SqlitePool::connect(&format!("sqlite:{}", data.join("tideci.db").display()))
+                .await
+                .unwrap();
+        sqlx::query("UPDATE jobs SET notify_on_failure = 0 WHERE id = 1")
+            .execute(&pool)
+            .await
+            .unwrap();
+    });
+    let ntfy = support::FakeNtfy::start();
+    configure_ntfy(&data, &ntfy, None);
+    let daemon = Daemon::start(&data);
+
+    let number = queue(&data, "game");
+    assert!(wait_for_run(&data, "game", number).contains(" failed "));
+    thread::sleep(Duration::from_millis(500));
+    assert!(ntfy.requests().is_empty());
+    drop(daemon);
+}
+
+#[test]
+fn lua_notify_sends_masked_messages_even_when_failure_alerts_are_off() {
+    let (root, url) = setup(
+        "notify_lua",
+        r#"return {
+  params = { secret = "default" },
+  steps = {
+    { name = "tell", run = function(ctx)
+        notify("hello " .. ctx.params.secret)
+      end },
+  },
+}
+"#,
+    );
+    let data = root.join("data");
+    assert!(
+        dev(&data, &["create-job", "game", "--repo", &url])
+            .status
+            .success()
+    );
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let pool =
+            sqlx::SqlitePool::connect(&format!("sqlite:{}", data.join("tideci.db").display()))
+                .await
+                .unwrap();
+        sqlx::query(
+            "INSERT INTO job_param_overrides (job_id, name, value, is_secret) VALUES (1, 'secret', 's3cret', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE jobs SET notify_on_failure = 0 WHERE id = 1")
+            .execute(&pool)
+            .await
+            .unwrap();
+    });
+    let ntfy = support::FakeNtfy::start();
+    configure_ntfy(&data, &ntfy, None);
+    let daemon = Daemon::start(&data);
+
+    let number = queue(&data, "game");
+    assert!(wait_for_run(&data, "game", number).contains(" passed "));
+    let requests = ntfy.wait_for(1);
+    assert_eq!(requests[0].header("Title"), Some("tideci"));
+    assert_eq!(requests[0].body, "hello ***");
+    let log = run_log(&data, 1, number);
+    assert!(log.contains("notify: hello ***"), "{log}");
+    assert!(!log.contains("s3cret"), "{log}");
+    drop(daemon);
+}
+
+#[test]
+fn a_failed_notification_logs_a_warning_and_keeps_the_run_status() {
+    let (root, url) = setup(
+        "notify_send_error",
+        "return { steps = { { name = \"bad\", run = { \"false\" } } } }\n",
+    );
+    let data = root.join("data");
+    assert!(
+        dev(&data, &["create-job", "game", "--repo", &url])
+            .status
+            .success()
+    );
+    let ntfy = support::FakeNtfy::start_with_status(500, "Internal Server Error");
+    configure_ntfy(&data, &ntfy, None);
+    let daemon = Daemon::start(&data);
+
+    let number = queue(&data, "game");
+    assert!(wait_for_run(&data, "game", number).contains(" failed "));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let log = run_log(&data, 1, number);
+        if log.contains("notification failed:") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no warning in log: {log}");
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(text(&dev(&data, &["list-runs", "game"])).contains(" failed "));
+    assert_eq!(ntfy.requests().len(), 1);
+    drop(daemon);
+}
+
+#[test]
+fn a_timed_out_run_sends_an_alert() {
+    let (root, url) = setup(
+        "notify_timeout",
+        "return { steps = { { name = \"slow\", run = { \"sleep\", \"5\" } } } }\n",
+    );
+    let data = root.join("data");
+    assert!(
+        dev(&data, &["create-job", "game", "--repo", &url])
+            .status
+            .success()
+    );
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let pool =
+            sqlx::SqlitePool::connect(&format!("sqlite:{}", data.join("tideci.db").display()))
+                .await
+                .unwrap();
+        sqlx::query("UPDATE jobs SET timeout_secs = 1 WHERE id = 1")
+            .execute(&pool)
+            .await
+            .unwrap();
+    });
+    let ntfy = support::FakeNtfy::start();
+    configure_ntfy(&data, &ntfy, None);
+    let daemon = Daemon::start(&data);
+
+    let number = queue(&data, "game");
+    assert!(wait_for_run(&data, "game", number).contains(" timed_out "));
+    let requests = ntfy.wait_for(1);
+    assert_eq!(requests[0].header("Title"), Some("tideci: game timed_out"));
+    assert!(
+        requests[0].body.contains("Status: timed_out"),
+        "{}",
+        requests[0].body
+    );
+    drop(daemon);
+}
+
+#[test]
+fn a_cancelled_run_between_failures_keeps_the_streak_quiet() {
+    let failing = "return { steps = { { name = \"bad\", run = { \"false\" } } } }\n";
+    let (root, url) = setup("notify_streak_cancel", failing);
+    let data = root.join("data");
+    assert!(
+        dev(&data, &["create-job", "game", "--repo", &url])
+            .status
+            .success()
+    );
+    let ntfy = support::FakeNtfy::start();
+    configure_ntfy(&data, &ntfy, None);
+    let daemon = Daemon::start(&data);
+
+    let first = queue(&data, "game");
+    assert!(wait_for_run(&data, "game", first).contains(" failed "));
+    ntfy.wait_for(1);
+
+    push(
+        &root,
+        "tide.lua",
+        b"return { steps = { { name = \"wait\", run = { \"sleep\", \"5\" } } } }\n",
+    );
+    let second = queue(&data, "game");
+    wait_for_status(&data, "game", second, "running");
+    assert!(
+        dev(&data, &["cancel", &second.to_string()])
+            .status
+            .success()
+    );
+    wait_for_status(&data, "game", second, "cancelled");
+
+    push(&root, "tide.lua", failing.as_bytes());
+    let third = queue(&data, "game");
+    assert!(wait_for_run(&data, "game", third).contains(" failed "));
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(ntfy.requests().len(), 1);
+    drop(daemon);
+}
+
+#[test]
+fn an_alert_without_a_base_url_omits_the_link() {
+    let (root, url) = setup(
+        "notify_no_base",
+        "return { steps = { { name = \"bad\", run = { \"false\" } } } }\n",
+    );
+    let data = root.join("data");
+    assert!(
+        dev(&data, &["create-job", "game", "--repo", &url])
+            .status
+            .success()
+    );
+    let ntfy = support::FakeNtfy::start();
+    set_settings(
+        &data,
+        &[
+            ("ntfy_url", ntfy.url.as_str()),
+            ("ntfy_topic", "tideci-alerts"),
+        ],
+    );
+    let daemon = Daemon::start(&data);
+
+    let number = queue(&data, "game");
+    assert!(wait_for_run(&data, "game", number).contains(" failed "));
+    let requests = ntfy.wait_for(1);
+    assert_eq!(requests[0].header("Click"), None);
+    assert!(!requests[0].body.contains("/runs/"), "{}", requests[0].body);
+    assert!(
+        requests[0].body.contains("Status: failed"),
+        "{}",
+        requests[0].body
+    );
+    drop(daemon);
+}
+
+#[test]
+fn lua_notify_send_failure_warns_and_the_step_passes() {
+    let (root, url) = setup(
+        "notify_lua_error",
+        "return { steps = { { name = \"tell\", run = function() notify(\"hi\") end } } }\n",
+    );
+    let data = root.join("data");
+    assert!(
+        dev(&data, &["create-job", "game", "--repo", &url])
+            .status
+            .success()
+    );
+    let ntfy = support::FakeNtfy::start_with_status(500, "Internal Server Error");
+    configure_ntfy(&data, &ntfy, None);
+    let daemon = Daemon::start(&data);
+
+    let number = queue(&data, "game");
+    assert!(wait_for_run(&data, "game", number).contains(" passed "));
+    let log = run_log(&data, 1, number);
+    assert!(log.contains("notify failed:"), "{log}");
+    assert!(log.trim_end().ends_with("status: passed"), "{log}");
+    drop(daemon);
+}
+
+#[test]
+fn an_always_failure_sends_its_error_in_the_alert() {
+    let (root, url) = setup(
+        "notify_always",
+        "return { steps = { { name = \"ok\", run = { \"true\" } } }, always = function() error(\"cleanup broke\") end }\n",
+    );
+    let data = root.join("data");
+    assert!(
+        dev(&data, &["create-job", "game", "--repo", &url])
+            .status
+            .success()
+    );
+    let ntfy = support::FakeNtfy::start();
+    configure_ntfy(&data, &ntfy, None);
+    let daemon = Daemon::start(&data);
+
+    let number = queue(&data, "game");
+    assert!(wait_for_run(&data, "game", number).contains(" failed "));
+    let requests = ntfy.wait_for(1);
+    assert!(
+        requests[0].body.contains("Error: always failed:"),
+        "{}",
+        requests[0].body
+    );
+    assert!(
+        requests[0].body.contains("cleanup broke"),
+        "{}",
+        requests[0].body
+    );
     drop(daemon);
 }

@@ -5,6 +5,7 @@
 <form class="settings forms" method="post" action="/settings"><input type="hidden" name="csrf" value="{{ csrf }}">
 {% if !error.is_empty() %}<p class="error" role="alert">{{ error }}</p>{% endif %}
 {% if saved %}<p class="success" role="status">Settings saved.</p>{% endif %}
+{% if !notice.is_empty() %}<p class="success" role="status">{{ notice }}</p>{% endif %}
 <section class="form-section with-intro">
   <div class="form-intro"><h2>Server</h2><p class="hint">The address used for links and secure sessions.</p></div>
   <div class="form-fields">
@@ -37,9 +38,23 @@
     </div>
   </div>
 </section>
+<section class="form-section with-intro">
+  <div class="form-intro"><h2>Notifications</h2><p class="hint">Send failure alerts and Lua notify() messages through ntfy. Leave the server and topic empty to turn notifications off.</p></div>
+  <div class="form-fields">
+    <div class="form-grid">
+      <div class="field"><label for="settings-ntfy-url">ntfy server URL</label><input id="settings-ntfy-url" name="ntfy_url" type="url" value="{{ settings.ntfy_url }}" placeholder="https://ntfy.sh"></div>
+      <div class="field"><label for="settings-ntfy-topic">ntfy topic</label><input id="settings-ntfy-topic" name="ntfy_topic" value="{{ settings.ntfy_topic }}" autocomplete="off"></div>
+    </div>
+    <div class="field"><label for="settings-ntfy-token">ntfy token</label><input id="settings-ntfy-token" name="ntfy_token" type="password" value="" autocomplete="new-password" placeholder="{% if settings.ntfy_token_saved %}Saved; leave blank to keep{% else %}Optional{% endif %}">{% if settings.ntfy_token_saved %}<label class="check"><input type="checkbox" name="clear_ntfy_token" value="1"><span class="check-text">Clear saved token</span></label>{% endif %}</div>
+  </div>
+</section>
 <div class="btn-row"><button class="btn btn-primary" type="submit">Save settings</button></div></form>
 
 <div class="forms settings-io">
+<section class="form-section with-intro">
+  <div class="form-intro"><h2>Test notification</h2><p class="hint">Sends a message using the saved ntfy settings.</p></div>
+  <form method="post" action="/settings/test-notify" class="form-fields"><input type="hidden" name="csrf" value="{{ csrf }}"><div class="btn-row"><button class="btn" type="submit">Send test notification</button></div></form>
+</section>
 <section class="form-section with-intro">
   <div class="form-intro"><h2>Export</h2><p class="hint">Download folders, jobs, settings, and encrypted secrets as a TOML file.</p></div>
   <form method="post" action="/settings/export" class="form-fields"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="text" autocomplete="username" value="tideci" hidden>

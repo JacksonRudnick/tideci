@@ -165,10 +165,10 @@ Goal: jobs run on their own and tell you when something breaks. **After this pha
 **Done when:** an every-minute job runs every minute, and a daylight saving change doesn't double-run or skip anything unexpected. Test this by faking the clock, not by waiting until March.
 
 ### M11: notifications (S)
-- [ ] `Notifier` trait, ntfy backend, settings page
-- [ ] Notify-on-failure checkbox, failure alert content (§9), sent only on the first failure of a streak (no recovery alert)
-- [ ] Real `notify()` in Lua
-- [ ] "Send test notification" button
+- [x] `Notifier` trait, ntfy backend, settings page
+- [x] Notify-on-failure checkbox, failure alert content (§9), sent only on the first failure of a streak (no recovery alert)
+- [x] Real `notify()` in Lua
+- [x] "Send test notification" button
 
 **Done when:** a failing job pings your phone once with a working link, and further failures stay quiet until it passes.
 

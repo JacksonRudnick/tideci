@@ -5,7 +5,7 @@ use std::rc::Rc;
 use mlua::{Lua, MultiValue, Table, Value};
 
 use crate::process::exec;
-use crate::protocol::{CommandEnv, line};
+use crate::protocol::{CommandEnv, FromJob, emit, line};
 use crate::stop::{self, SharedStop, raise};
 
 /// `cmd`, `log` and `notify` for a step. The runner's versions replace the load-time stubs.
@@ -27,7 +27,7 @@ pub fn install_globals(lua: &Lua, shared: &SharedStop, env: &CommandEnv) -> mlua
     globals.set(
         "notify",
         lua.create_function(move |_, message: String| {
-            line(format!("notify: {message}"));
+            emit(&FromJob::Notify { text: message });
             Ok(())
         })?,
     )?;
