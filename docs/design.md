@@ -446,6 +446,7 @@ Uses sqlx, WAL mode, and numbered migration files.
 | catch_up | bool | default false |
 | notify_on_failure | bool | default true |
 | queue_cap | integer null | null = global default (10) |
+| next_due_at | timestamp null | next scheduled trigger, UTC seconds |
 | pinned_commit | text null | |
 | current_version_id | integer fk null | last good job file version |
 | last_config_error | text null | |
@@ -528,15 +529,16 @@ Uses sqlx, WAL mode, and numbered migration files.
 
 ## 13. Module layout
 
-As built after M9. The scheduler, notifications, retention, and export/import are still to come.
+As built after M10. Notifications, retention, and export/import are still to come.
 
 ```
 src/
   main.rs            module declarations
   cli.rs             `tide run`, `tide serve`, `tide dev`, recovery commands, exit codes
   config.rs          data folder, layout folders, listen/proxy settings, queue cap (env, tideci.toml)
-  server.rs          `tide serve`: startup, shutdown signals, web server, dispatcher
+  server.rs          `tide serve`: startup, shutdown signals, web server, dispatcher, scheduler
   dispatcher.rs      queue, concurrency limit, one run per job, cancel, shutdown
+  scheduler.rs       cron, timezone, next due times, catch-up, skipped triggers
   lifecycle.rs       one run from fetch to final status (§7.4)
   supervisor.rs      follows the job process: stops, kills, step events, the log
   log.rs             run log: numbering, timestamps, masking, size cap
@@ -557,7 +559,8 @@ src/
   web.rs             web server: setup, login/logout, settings, folders/jobs/runs pages, CSRF, throttling
   db/
     mod.rs           pool, WAL, migrations, time helper
-    migrations/      0001_init.sql (§12 tables), 0002_cancel.sql, 0003_job_commits.sql
+    migrations/      0001_init.sql (§12 tables), 0002_cancel.sql, 0003_job_commits.sql,
+                     0004_schedule.sql
     jobs.rs          folders, jobs, env, overrides, params, job file versions
     runs.rs          queue, claims, run steps and params, cancel requests
     settings.rs      settings table (concurrency and server settings)
@@ -565,7 +568,7 @@ src/
 templates/            Askama templates, CSS, and small page scripts
 ```
 
-Not yet built: `scheduler.rs`, log retention, `notify/`, and `export.rs`.
+Not yet built: log retention, `notify/`, and `export.rs`.
 
 ## 14. Build order
 
@@ -578,7 +581,7 @@ Each milestone ends with something you can run.
 5. **Dispatcher.** Queue in the database, concurrency limit, run lifecycle, statuses, crash recovery, shutdown.
 6. **Web basics.** Setup code, login, folder tree, job page, Run job page, run history.
 7. **Live logs.** Broadcast registry and SSE.
-8. **Scheduler.** Cron, timezone, next run preview, catch-up, overlap folding.
+8. **Scheduler.** Cron, timezone, next run preview, catch-up, queue cap.
 9. **Notifications.** Notifier trait, ntfy, first-failure-of-streak alerts.
 10. **Run details.** Steps view, job file viewer and diff, workspace browser.
 11. **Export/import.**

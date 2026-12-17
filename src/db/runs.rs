@@ -276,7 +276,12 @@ pub async fn params(pool: &SqlitePool, run_id: i64) -> Result<Vec<ParamRow>> {
 /// Queues a scheduled trigger, unless the job already has `cap` scheduled runs queued. Then the
 /// trigger is recorded as a skipped run, so the skip shows up. Returns the number and whether it
 /// was queued.
-pub async fn enqueue_scheduled(pool: &SqlitePool, job_id: i64, cap: i64) -> Result<(i64, bool)> {
+pub async fn enqueue_scheduled(
+    pool: &SqlitePool,
+    job_id: i64,
+    cap: i64,
+    next_due_at: Option<i64>,
+) -> Result<(i64, bool)> {
     let mut tx = pool.begin().await?;
     let queued = sqlx::query_scalar!(
         "SELECT COUNT(*) AS \"queued!\" FROM runs
@@ -306,6 +311,11 @@ pub async fn enqueue_scheduled(pool: &SqlitePool, job_id: i64, cap: i64) -> Resu
     )
     .execute(&mut *tx)
     .await?;
+    if let Some(due) = next_due_at {
+        sqlx::query!("UPDATE jobs SET next_due_at = ? WHERE id = ?", due, job_id)
+            .execute(&mut *tx)
+            .await?;
+    }
     tx.commit().await?;
     Ok((number, !full))
 }

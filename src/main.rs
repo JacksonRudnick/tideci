@@ -16,6 +16,7 @@ mod process;
 mod protocol;
 mod recovery;
 mod runner;
+mod scheduler;
 mod server;
 mod ssh;
 mod stop;

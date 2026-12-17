@@ -18,7 +18,7 @@ use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use hmac::{Hmac, KeyInit, Mac};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{Row, SqlitePool};
 use tokio::sync::mpsc;
@@ -31,6 +31,7 @@ use crate::db::runs;
 use crate::lifecycle::{self, Context};
 use crate::log::utc_timestamp;
 use crate::logs::{self, LogLine};
+use crate::scheduler;
 use crate::ssh;
 
 const SESSION_SECONDS: i64 = 30 * 24 * 60 * 60;
@@ -188,6 +189,7 @@ pub async fn router(
         .route("/login", get(login_page).post(login))
         .route("/logout", post(logout))
         .route("/settings", get(settings_page).post(save_settings))
+        .route("/schedule-preview", get(schedule_preview))
         .route("/running", get(running_page))
         .route("/jobs", get(jobs_page).post(create_job))
         .route("/jobs/new", get(new_job_page))
@@ -555,6 +557,78 @@ fn validate_settings(settings: &mut Settings) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct PreviewQuery {
+    #[serde(default)]
+    schedule: String,
+}
+
+#[derive(Serialize)]
+struct PreviewJson {
+    timezone: String,
+    times: Vec<String>,
+}
+
+async fn schedule_preview(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(query): Query<PreviewQuery>,
+) -> WebResult {
+    if session_user(&app.pool, &headers)
+        .await
+        .map_err(internal)?
+        .is_none()
+    {
+        return Ok(StatusCode::UNAUTHORIZED.into_response());
+    }
+    let tz = scheduler::timezone(&app.pool).await.map_err(internal)?;
+    match scheduler::format_preview(&query.schedule, tz, chrono::Utc::now(), 5) {
+        Ok(times) => Ok(Json(PreviewJson {
+            timezone: tz.name().to_string(),
+            times,
+        })
+        .into_response()),
+        Err(error) => Ok((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": error })),
+        )
+            .into_response()),
+    }
+}
+
+struct ScheduleInfo {
+    timezone: String,
+    next_runs: Vec<String>,
+    schedule_error: String,
+}
+
+async fn schedule_info(
+    pool: &SqlitePool,
+    schedule: Option<&str>,
+) -> Result<ScheduleInfo, StatusCode> {
+    let tz = scheduler::timezone(pool).await.map_err(internal)?;
+    let timezone = tz.name().to_string();
+    let Some(schedule) = schedule.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(ScheduleInfo {
+            timezone,
+            next_runs: Vec::new(),
+            schedule_error: String::new(),
+        });
+    };
+    match scheduler::format_preview(schedule, tz, chrono::Utc::now(), 5) {
+        Ok(next_runs) => Ok(ScheduleInfo {
+            timezone,
+            next_runs,
+            schedule_error: String::new(),
+        }),
+        Err(schedule_error) => Ok(ScheduleInfo {
+            timezone,
+            next_runs: Vec::new(),
+            schedule_error,
+        }),
+    }
+}
+
 pub fn validate_password(password: &str) -> Result<(), &'static str> {
     if password.chars().count() < 12 || password.len() > 1024 {
         return Err("Password must be at least 12 characters and at most 1024 bytes.");
@@ -708,6 +782,7 @@ async fn setup(
         .try_acquire()
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
     let hash = hash_async(form.password).await?;
+    let previous = settings_values(&app.pool).await.map_err(internal)?;
     let mut tx = app.pool.begin().await.map_err(internal)?;
     let inserted = sqlx::query("INSERT INTO users (id, username, password_hash, created_at) SELECT 1, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM users)")
         .bind(form.username.trim()).bind(hash).bind(db::now()).execute(&mut *tx).await.map_err(internal)?;
@@ -721,6 +796,11 @@ async fn setup(
         .await?
         .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
     tx.commit().await.map_err(internal)?;
+    if previous.timezone != form.settings.timezone {
+        scheduler::recompute_all(&app.pool, chrono::Utc::now())
+            .await
+            .map_err(internal)?;
+    }
     clear_failures(&app, ip)?;
     let secure = cookie_is_secure(Some(&form.settings.base_url), &headers, app.trust_proxy);
     add_cookie(
@@ -896,11 +976,17 @@ async fn save_settings(
             ssh_public_key,
         });
     }
+    let previous = settings_values(&app.pool).await.map_err(internal)?;
     let mut tx = app.pool.begin().await.map_err(internal)?;
     write_settings(&mut tx, &form.settings)
         .await
         .map_err(internal)?;
     tx.commit().await.map_err(internal)?;
+    if previous.timezone != form.settings.timezone {
+        scheduler::recompute_all(&app.pool, chrono::Utc::now())
+            .await
+            .map_err(internal)?;
+    }
     let token = cookie(&headers, SESSION_COOKIE).ok_or(StatusCode::UNAUTHORIZED)?;
     let expiry = sqlx::query_scalar::<_, i64>(
         "SELECT expires_at FROM sessions WHERE token_hash = ? AND expires_at > ?",
@@ -1756,6 +1842,9 @@ struct JobPage {
     branch: String,
     timeout: String,
     schedule: String,
+    timezone: String,
+    next_runs: Vec<String>,
+    schedule_error: String,
     status_class: &'static str,
     status_label: String,
     runs: Vec<RunRowView>,
@@ -1816,6 +1905,7 @@ async fn job_page(
             }
         })
         .collect();
+    let schedule_info = schedule_info(&app.pool, job.schedule.as_deref()).await?;
     let page = JobPage {
         csrf: String::new(),
         section: "jobs",
@@ -1826,6 +1916,9 @@ async fn job_page(
         branch: job.branch.clone(),
         timeout: format_duration(job.timeout_secs),
         schedule: job.schedule.clone().unwrap_or_else(|| "Not set".into()),
+        timezone: schedule_info.timezone,
+        next_runs: schedule_info.next_runs,
+        schedule_error: schedule_info.schedule_error,
         status_class: status_class(status),
         status_label: status_label(status),
         runs,
@@ -1936,6 +2029,9 @@ struct JobConfigView {
     file_path: String,
     timeout_secs: String,
     schedule: String,
+    timezone: String,
+    next_runs: Vec<String>,
+    schedule_error: String,
     catch_up: bool,
     notify_on_failure: bool,
     pinned_commit: String,
@@ -2011,6 +2107,7 @@ async fn load_config_view(app: &App, id: i64) -> Result<Option<JobConfigView>, S
     let running = runs::running_count(&app.pool, id).await.map_err(internal)? > 0;
     let statuses = runs::latest_statuses(&app.pool).await.map_err(internal)?;
     let status = statuses.get(&id).map(String::as_str);
+    let schedule_info = schedule_info(&app.pool, job.schedule.as_deref()).await?;
     Ok(Some(JobConfigView {
         id,
         name: job.name.clone(),
@@ -2023,6 +2120,9 @@ async fn load_config_view(app: &App, id: i64) -> Result<Option<JobConfigView>, S
         file_path: job.file_path.clone(),
         timeout_secs: job.timeout_secs.to_string(),
         schedule: job.schedule.clone().unwrap_or_default(),
+        timezone: schedule_info.timezone,
+        next_runs: schedule_info.next_runs,
+        schedule_error: schedule_info.schedule_error,
         catch_up: job.catch_up,
         notify_on_failure: job.notify_on_failure,
         pinned_commit: job.pinned_commit.clone().unwrap_or_default(),
@@ -2120,6 +2220,27 @@ async fn render_config(
     })
 }
 
+async fn render_config_schedule_error(
+    app: &App,
+    id: i64,
+    csrf: String,
+    error: String,
+) -> WebResult {
+    let Some(mut view) = load_config_view(app, id).await? else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    view.schedule_error = error;
+    render(JobConfigPage {
+        csrf,
+        section: "jobs",
+        notice: String::new(),
+        error: String::new(),
+        folder_picker: view.folder_picker.clone(),
+        folder_display: view.folder_display.clone(),
+        view,
+    })
+}
+
 #[derive(Deserialize)]
 struct JobConfigForm {
     csrf: String,
@@ -2203,6 +2324,11 @@ async fn save_job(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    if let Some(value) = schedule.as_deref()
+        && let Err(error) = scheduler::validate(value)
+    {
+        return render_config_schedule_error(&app, id, form.csrf, error).await;
+    }
     let pinned = form
         .pinned_commit
         .as_deref()

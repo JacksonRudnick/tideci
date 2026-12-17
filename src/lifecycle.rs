@@ -378,7 +378,7 @@ fn context(job: &JobRow, path: String, run: &Claimed, commit: String) -> RunCont
     RunContext {
         job_name: job.name.clone(),
         job_path: path,
-        schedule: None,
+        schedule: job.schedule.clone(),
         git: Some(GitInfo {
             repo: job.repo_url.clone(),
             branch: job.branch.clone(),

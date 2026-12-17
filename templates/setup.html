@@ -16,7 +16,7 @@
     <section id="server" hidden><p class="step">Step 2 of 2 · Server</p><h2>Server settings</h2><p class="intro">These settings apply to all your jobs.</p>
       <label>Base URL<input name="base_url" type="url" value="{{ settings.base_url }}" required placeholder="https://tide.example.com"><span class="hint">The address you use to access tideci.</span></label>
       <div class="fields"><label>Max concurrent runs<input name="max_concurrent" type="number" min="1" max="256" value="{{ settings.max_concurrent }}" required></label><label>Max log size (MiB)<input name="max_log_mb" type="number" min="1" max="1024" value="{{ settings.max_log_mb }}" required></label>
-      <label>Timezone<input name="timezone" value="{{ settings.timezone }}" required><span class="hint">Used when scheduling is available.</span></label><label>Log retention (days)<input name="retention_days" type="number" min="1" max="36500" value="{{ settings.retention_days }}" required><span class="hint">Retention cleanup is not available yet.</span></label></div>
+      <label>Timezone<input name="timezone" value="{{ settings.timezone }}" required><span class="hint">Used for job schedules.</span></label><label>Log retention (days)<input name="retention_days" type="number" min="1" max="36500" value="{{ settings.retention_days }}" required><span class="hint">Retention cleanup is not available yet.</span></label></div>
       <div class="actions"><button type="button" class="secondary" id="back">Back</button><button type="submit">Finish setup</button></div>
     </section>
   </form></div>

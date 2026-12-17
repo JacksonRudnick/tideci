@@ -314,3 +314,47 @@ if (runLive && runLive.dataset.active === 'true') {
   pollState();
   window.addEventListener('beforeunload', () => clearInterval(poll));
 }
+
+const scheduleInput = document.querySelector('[data-schedule-preview]');
+if (scheduleInput) {
+  const list = document.getElementById('schedule-preview');
+  const errorEl = document.getElementById('schedule-error');
+  let timer;
+  let seq = 0;
+  const refresh = async () => {
+    const value = scheduleInput.value.trim();
+    const mine = ++seq;
+    try {
+      const response = await fetch(`/schedule-preview?schedule=${encodeURIComponent(value)}`, {
+        headers: { Accept: 'application/json' },
+      });
+      const data = await response.json();
+      if (mine !== seq) return;
+      if (!response.ok) {
+        if (list) list.replaceChildren();
+        if (errorEl) {
+          errorEl.textContent = data.error || 'Invalid schedule.';
+          errorEl.hidden = false;
+        }
+        return;
+      }
+      if (errorEl) {
+        errorEl.textContent = '';
+        errorEl.hidden = true;
+      }
+      if (list) {
+        list.replaceChildren(...data.times.map(text => {
+          const li = document.createElement('li');
+          li.textContent = text;
+          return li;
+        }));
+      }
+    } catch (_) {
+    }
+  };
+  scheduleInput.addEventListener('input', () => {
+    clearTimeout(timer);
+    timer = setTimeout(refresh, 250);
+  });
+}
+

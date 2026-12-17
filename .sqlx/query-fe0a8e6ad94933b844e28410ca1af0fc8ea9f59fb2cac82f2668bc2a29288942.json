@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT schedule, next_due_at FROM jobs WHERE id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "schedule",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "schedule"
+          }
+        }
+      },
+      {
+        "name": "next_due_at",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "next_due_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true,
+      true
+    ]
+  },
+  "hash": "fe0a8e6ad94933b844e28410ca1af0fc8ea9f59fb2cac82f2668bc2a29288942"
+}

@@ -4,6 +4,7 @@
 use std::error::Error;
 use std::fs;
 
+use chrono::{DateTime, Utc};
 use clap::Subcommand;
 use tokio::runtime::Runtime;
 
@@ -13,6 +14,7 @@ use crate::db::runs::{self, RunRow};
 use crate::db::settings;
 use crate::db::{self};
 use crate::log::utc_timestamp;
+use crate::scheduler;
 
 #[derive(Subcommand)]
 pub enum DevCommand {
@@ -77,6 +79,27 @@ pub enum DevCommand {
     ListRuns { path: String },
     /// Show one run of a job by its number, with its steps
     ShowRun { path: String, number: i64 },
+    /// Set a job's cron schedule as if saved at --at, for tests and setup
+    SetSchedule {
+        path: String,
+        /// A 5-field cron expression, or `-` to clear the schedule
+        schedule: String,
+        /// Also set whether missed runs catch up on startup
+        #[arg(long)]
+        catch_up: Option<bool>,
+        /// Pretend the schedule is saved at this RFC 3339 time
+        #[arg(long)]
+        at: Option<String>,
+    },
+    /// Run one scheduler pass, optionally pretending it is startup or another time
+    SchedulerTick {
+        /// Pretend the current time is this RFC 3339 time
+        #[arg(long)]
+        at: Option<String>,
+        /// Treat every past due time as missed, as on daemon startup
+        #[arg(long)]
+        startup: bool,
+    },
 }
 
 pub fn run(command: DevCommand) -> Result<(), Box<dyn Error>> {
@@ -181,7 +204,8 @@ pub fn run(command: DevCommand) -> Result<(), Box<dyn Error>> {
                 let job = job_at(&pool, &path).await?;
                 if scheduled {
                     let cap = config::queue_cap(&data_dir, job.queue_cap)?;
-                    let (number, queued) = runs::enqueue_scheduled(&pool, job.id, cap).await?;
+                    let (number, queued) =
+                        runs::enqueue_scheduled(&pool, job.id, cap, None).await?;
                     match queued {
                         true => println!("queued scheduled run #{number} of {path}"),
                         false => println!("skipped scheduled run #{number} of {path}: queue full"),
@@ -216,6 +240,37 @@ pub fn run(command: DevCommand) -> Result<(), Box<dyn Error>> {
                     println!("{}", describe(&run));
                 }
             }
+            DevCommand::SetSchedule {
+                path,
+                schedule,
+                catch_up,
+                at,
+            } => {
+                let job = job_at(&pool, &path).await?;
+                let schedule = (schedule != "-").then_some(schedule.as_str());
+                jobs::update_schedule(&pool, job.id, schedule, catch_up, parse_at(at.as_deref())?)
+                    .await?;
+                match schedule {
+                    Some(s) => println!("set schedule for {path}: {s}"),
+                    None => println!("cleared schedule for {path}"),
+                }
+            }
+            DevCommand::SchedulerTick { at, startup } => {
+                let now = parse_at(at.as_deref())?;
+                for action in scheduler::tick(&pool, &data_dir, now, startup).await? {
+                    match action {
+                        scheduler::TickAction::Queued { path, number } => {
+                            println!("queued scheduled run #{number} of {path}");
+                        }
+                        scheduler::TickAction::Skipped { path, number } => {
+                            println!("skipped scheduled run #{number} of {path}: queue full");
+                        }
+                        scheduler::TickAction::Missed { path } => {
+                            println!("missed scheduled run of {path} (catch-up off)");
+                        }
+                    }
+                }
+            }
             DevCommand::ShowRun { path, number } => {
                 let job_id = job_at(&pool, &path).await?.id;
                 let run = runs::list(&pool, job_id)
@@ -240,6 +295,13 @@ pub fn run(command: DevCommand) -> Result<(), Box<dyn Error>> {
             }
         }
         Ok(())
+    })
+}
+
+fn parse_at(at: Option<&str>) -> Result<DateTime<Utc>, Box<dyn Error>> {
+    Ok(match at {
+        Some(value) => DateTime::parse_from_rfc3339(value)?.with_timezone(&Utc),
+        None => Utc::now(),
     })
 }
 

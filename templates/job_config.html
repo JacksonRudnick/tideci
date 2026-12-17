@@ -39,11 +39,11 @@
       <div class="form-grid">
         <div class="field"><label for="job-timeout">Timeout (seconds)</label><input id="job-timeout" name="timeout_secs" type="number" min="1" max="5256000" value="{{ view.timeout_secs }}" required></div>
         <div class="field"><label for="job-queue-cap">Queue cap override</label><input id="job-queue-cap" name="queue_cap" type="number" min="1" value="{{ view.queue_cap }}" placeholder="Server default"><p class="hint">Scheduled runs only; leave blank for the server default.</p></div>
-        <div class="field"><label for="job-schedule">Schedule</label><input id="job-schedule" name="schedule" value="{{ view.schedule }}" placeholder="Not set" autocomplete="off"><p class="hint">Scheduling is not available yet.</p></div>
+        <div class="field"><label for="job-schedule">Schedule</label><input id="job-schedule" name="schedule" value="{{ view.schedule }}" placeholder="Not set" autocomplete="off" data-schedule-preview>{% if !view.schedule_error.is_empty() %}<p class="error" id="schedule-error" role="alert">{{ view.schedule_error }}</p>{% else %}<p class="error" id="schedule-error" role="alert" hidden></p>{% endif %}<p class="hint">5-field cron in {{ view.timezone }}.</p><ul id="schedule-preview" class="next-runs" aria-label="Next run times">{% for time in view.next_runs %}<li>{{ time }}</li>{% endfor %}</ul></div>
         <div class="field"><label for="job-pin">Pinned commit</label><input id="job-pin" name="pinned_commit" value="{{ view.pinned_commit }}" placeholder="Newest on branch" autocomplete="off"><p class="hint">Leave blank to use the newest commit on the branch.</p></div>
       </div>
       <div class="checks">
-        <label class="check"><input type="checkbox" name="catch_up" value="1"{% if view.catch_up %} checked{% endif %}> Catch up missed scheduled runs on startup <span class="hint">Scheduling is not available yet.</span></label>
+        <label class="check"><input type="checkbox" name="catch_up" value="1"{% if view.catch_up %} checked{% endif %}> Catch up missed scheduled runs on startup <span class="hint">Runs once on startup, however many scheduled times were missed.</span></label>
         <label class="check"><input type="checkbox" name="notify_on_failure" value="1"{% if view.notify_on_failure %} checked{% endif %}> Notify on failure <span class="hint">Notifications are not available yet.</span></label>
       </div>
       <div class="btn-row"><button class="btn btn-primary" type="submit">Save changes</button></div>

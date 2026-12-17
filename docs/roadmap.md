@@ -156,11 +156,11 @@ Goal: you can do everything from the browser.
 Goal: jobs run on their own and tell you when something breaks. **After this phase tideci is usable day to day.** Switch your real jobs over here.
 
 ### M10: scheduler (M)
-- [ ] Cron parsing with a timezone-aware crate
-- [ ] Global timezone setting
-- [ ] Next 5 run times shown in the editor and on the job page
-- [ ] Enqueue on schedule up to the per-job queue cap, recording skipped triggers on the job page
-- [ ] Catch-up on startup for jobs with it turned on
+- [x] Cron parsing with a timezone-aware crate
+- [x] Global timezone setting
+- [x] Next 5 run times shown in the editor and on the job page
+- [x] Enqueue on schedule up to the per-job queue cap, recording skipped triggers on the job page
+- [x] Catch-up on startup for jobs with it turned on
 
 **Done when:** an every-minute job runs every minute, and a daylight saving change doesn't double-run or skip anything unexpected. Test this by faking the clock, not by waiting until March.
 

@@ -1625,3 +1625,197 @@ fn pinned_job_file_page_shows_the_pinned_file() {
     assert!(page.contains(&head[..8]), "{page}");
     assert!(!page.contains("has not been fetched"), "{page}");
 }
+
+fn create_simple_job(server: &Server, session: &str, name: &str) {
+    let (page, cookies) = authed_page(server, session, "/jobs/new");
+    let token = csrf(&page);
+    let body = format!(
+        "csrf={token}&name={name}&folder_id=&repo_url=file%3A%2F%2F%2Fnonexistent&branch=main&file_path=tide.lua"
+    );
+    let created = server.request("POST", "/jobs", &cookies, &body);
+    assert!(created.starts_with("HTTP/1.1 303"), "{created}");
+}
+
+fn next_due(server: &Server) -> i64 {
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let pool = sqlx::SqlitePool::connect(&format!(
+            "sqlite:{}",
+            server.data.join("tideci.db").display()
+        ))
+        .await
+        .unwrap();
+        let due: Option<i64> = sqlx::query_scalar("SELECT next_due_at FROM jobs WHERE id = 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        due.expect("next_due_at is set")
+    })
+}
+
+#[test]
+fn scheduling_uses_cron_with_preview_and_rejects_invalid_schedules() {
+    let server = Server::start("web_schedule");
+    let session = server.complete_setup();
+    create_simple_job(&server, &session, "Scheduled");
+
+    let response = server.request(
+        "GET",
+        "/schedule-preview?schedule=0%203%20%2A%20%2A%20%2A",
+        &session,
+        "",
+    );
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.contains("\"timezone\":\"UTC\""), "{response}");
+    assert_eq!(response.matches("03:00 UTC").count(), 5, "{response}");
+    let bad = server.request(
+        "GET",
+        "/schedule-preview?schedule=0%2030%202%20%2A%20%2A%20%2A",
+        &session,
+        "",
+    );
+    assert!(bad.starts_with("HTTP/1.1 400"), "{bad}");
+    assert!(bad.contains("5-field"), "{bad}");
+    let empty = server.request("GET", "/schedule-preview?schedule=", &session, "");
+    assert!(
+        empty.starts_with("HTTP/1.1 200") && empty.contains("\"times\":[]"),
+        "{empty}"
+    );
+    let unauth = server.request(
+        "GET",
+        "/schedule-preview?schedule=0%203%20%2A%20%2A%20%2A",
+        "",
+        "",
+    );
+    assert!(unauth.starts_with("HTTP/1.1 401"), "{unauth}");
+
+    let (config, cookies) = authed_page(&server, &session, "/jobs/1/config");
+    let token = csrf(&config);
+    let save = |schedule: &str, timeout: &str| {
+        format!(
+            "csrf={token}&name=Scheduled&folder_id=&repo_url=file%3A%2F%2F%2Fnonexistent&branch=main&file_path=tide.lua&timeout_secs={timeout}&schedule={}&notify_on_failure=1",
+            enc(schedule)
+        )
+    };
+    let saved = server.request(
+        "POST",
+        "/jobs/1/config",
+        &cookies,
+        &save("0 3 * * *", "1800"),
+    );
+    assert!(saved.starts_with("HTTP/1.1 303"), "{saved}");
+
+    let config = server.request("GET", "/jobs/1/config", &session, "");
+    assert!(config.contains("value=\"0 3 * * *\""), "{config}");
+    assert!(config.matches("03:00 UTC").count() >= 5, "{config}");
+    assert!(
+        !config.contains("Scheduling is not available yet"),
+        "{config}"
+    );
+    let job = server.request("GET", "/jobs/1", &session, "");
+    assert!(job.matches("03:00 UTC").count() >= 5, "{job}");
+
+    let (config, cookies) = authed_page(&server, &session, "/jobs/1/config");
+    let token = csrf(&config);
+    let refused = server.request(
+        "POST",
+        "/jobs/1/config",
+        &cookies,
+        &format!(
+            "csrf={token}&name=Scheduled&folder_id=&repo_url=file%3A%2F%2F%2Fnonexistent&branch=main&file_path=tide.lua&timeout_secs=1800&schedule={}&notify_on_failure=1",
+            enc("0 30 2 * * *")
+        ),
+    );
+    assert!(refused.starts_with("HTTP/1.1 200"), "{refused}");
+    assert!(
+        refused.contains("Use a 5-field cron expression"),
+        "{refused}"
+    );
+    let message = refused.find("Use a 5-field cron expression").unwrap();
+    let pin = refused.find("id=\"job-pin\"").unwrap();
+    assert!(message < pin, "schedule error is not next to the field");
+    let config = server.request("GET", "/jobs/1/config", &session, "");
+    assert!(config.contains("value=\"0 3 * * *\""), "{config}");
+}
+
+#[test]
+fn timezone_changes_recompute_due_times_and_unrelated_edits_keep_them() {
+    let server = Server::start("web_schedule_tz");
+    let session = server.complete_setup();
+    create_simple_job(&server, &session, "Scheduled");
+    let run_dev = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_tide"))
+            .arg("dev")
+            .args(args)
+            .env("TIDE_DATA_DIR", &server.data)
+            .output()
+            .unwrap()
+    };
+    let set = run_dev(&[
+        "set-schedule",
+        "Scheduled",
+        "0 3 * * *",
+        "--at",
+        "2026-01-01T00:00:00Z",
+    ]);
+    assert!(
+        set.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+    let due = next_due(&server);
+    assert_eq!(due % 86400, 3 * 3600, "03:00 UTC on the hour: {due}");
+
+    let (config, cookies) = authed_page(&server, &session, "/jobs/1/config");
+    let token = csrf(&config);
+    let body = format!(
+        "csrf={token}&name=Scheduled&folder_id=&repo_url=file%3A%2F%2F%2Fnonexistent&branch=main&file_path=tide.lua&timeout_secs=60&schedule={}&notify_on_failure=1",
+        enc("0 3 * * *")
+    );
+    let saved = server.request("POST", "/jobs/1/config", &cookies, &body);
+    assert!(saved.starts_with("HTTP/1.1 303"), "{saved}");
+    assert_eq!(next_due(&server), due, "unrelated save moved next_due_at");
+
+    let (page, cookies) = authed_page(&server, &session, "/settings");
+    let token = csrf(&page);
+    let body = format!(
+        "csrf={token}&base_url=http%3A%2F%2Flocalhost%3A8080&timezone=UTC&max_concurrent=3&max_log_mb=50&retention_days=30"
+    );
+    let saved = server.request("POST", "/settings", &cookies, &body);
+    assert!(saved.starts_with("HTTP/1.1 200"), "{saved}");
+    assert_eq!(
+        next_due(&server),
+        due,
+        "settings save without a timezone change moved next_due_at"
+    );
+
+    let (page, cookies) = authed_page(&server, &session, "/settings");
+    let token = csrf(&page);
+    let body = format!(
+        "csrf={token}&base_url=http%3A%2F%2Flocalhost%3A8080&timezone=Asia%2FTokyo&max_concurrent=2&max_log_mb=50&retention_days=30"
+    );
+    let saved = server.request("POST", "/settings", &cookies, &body);
+    assert!(saved.starts_with("HTTP/1.1 200"), "{saved}");
+    let due = next_due(&server);
+    assert_eq!(due % 86400, 18 * 3600, "03:00 JST is 18:00 UTC: {due}");
+    let preview = server.request(
+        "GET",
+        "/schedule-preview?schedule=0%203%20%2A%20%2A%20%2A",
+        &session,
+        "",
+    );
+    assert!(preview.contains("\"timezone\":\"Asia/Tokyo\""), "{preview}");
+    assert!(preview.contains("03:00 JST"), "{preview}");
+
+    let (page, cookies) = authed_page(&server, &session, "/settings");
+    let token = csrf(&page);
+    let body = format!(
+        "csrf={token}&base_url=http%3A%2F%2Flocalhost%3A8080&timezone=UTC&max_concurrent=2&max_log_mb=50&retention_days=30"
+    );
+    assert!(
+        server
+            .request("POST", "/settings", &cookies, &body)
+            .starts_with("HTTP/1.1 200")
+    );
+    let due = next_due(&server);
+    assert_eq!(due % 86400, 3 * 3600, "03:00 UTC: {due}");
+}

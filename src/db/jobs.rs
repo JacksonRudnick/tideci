@@ -35,11 +35,22 @@ pub struct JobRow {
     pub pinned_commit: Option<String>,
     pub queue_cap: Option<i64>,
     pub last_config_error: Option<String>,
+    pub next_due_at: Option<i64>,
+}
+
+fn check_queue_cap(cap: Option<i64>) -> Result<()> {
+    if let Some(cap) = cap
+        && cap < 1
+    {
+        return Err("Queue cap must be a whole number of at least 1, or empty.".into());
+    }
+    Ok(())
 }
 
 /// Creates the job at `path` (like `sites/blog/game`), making any folders on the way that do not
 /// exist. A name already used by a folder or job at the same level is refused.
 pub async fn create_job(pool: &SqlitePool, path: &str, job: &NewJob) -> Result<i64> {
+    check_queue_cap(job.queue_cap)?;
     let mut folders: Vec<&str> = path.split('/').collect();
     let name = folders.pop().unwrap_or_default();
     if name.is_empty() || folders.iter().any(|folder| folder.is_empty()) {
@@ -99,6 +110,7 @@ pub async fn create_job_in_folder(
     name: &str,
     job: &NewJob,
 ) -> Result<i64> {
+    check_queue_cap(job.queue_cap)?;
     let name = name.trim();
     if name.is_empty() {
         return Err("Enter a job name.".into());
@@ -192,7 +204,7 @@ pub async fn jobs(pool: &SqlitePool) -> Result<Vec<JobRow>> {
         JobRow,
         "SELECT id, folder_id, name, repo_url, branch, file_path, schedule, timeout_secs,
             catch_up AS \"catch_up: bool\", notify_on_failure AS \"notify_on_failure: bool\",
-            pinned_commit, queue_cap, last_config_error
+            pinned_commit, queue_cap, last_config_error, next_due_at
          FROM jobs ORDER BY id"
     )
     .fetch_all(pool)
@@ -205,7 +217,7 @@ pub async fn job(pool: &SqlitePool, id: i64) -> Result<Option<JobRow>> {
         JobRow,
         "SELECT id, folder_id, name, repo_url, branch, file_path, schedule, timeout_secs,
             catch_up AS \"catch_up: bool\", notify_on_failure AS \"notify_on_failure: bool\",
-            pinned_commit, queue_cap, last_config_error
+            pinned_commit, queue_cap, last_config_error, next_due_at
          FROM jobs WHERE id = ?",
         id
     )
@@ -371,10 +383,12 @@ pub async fn update_job(
     job: &NewJob,
     options: &JobOptions<'_>,
 ) -> Result<()> {
+    check_queue_cap(job.queue_cap)?;
     let name = name.trim();
     if name.is_empty() {
         return Err("Enter a job name.".into());
     }
+    let tz = crate::scheduler::timezone(pool).await?;
     let mut tx = pool.begin().await?;
     sqlx::query!("UPDATE jobs SET name = name WHERE id = ?", id)
         .execute(&mut *tx)
@@ -408,27 +422,102 @@ pub async fn update_job(
     if job_taken.is_some() {
         return Err(format!("a job named `{name}` already exists there").into());
     }
+    let existing = sqlx::query!("SELECT schedule, next_due_at FROM jobs WHERE id = ?", id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or("That job no longer exists.")?;
+    let old_schedule = trimmed(existing.schedule.as_deref());
+    let new_schedule = trimmed(options.schedule);
+    let next_due = next_due_on_change(
+        old_schedule,
+        existing.next_due_at,
+        new_schedule,
+        chrono::Utc::now(),
+        tz,
+    )?;
     sqlx::query!(
         "UPDATE jobs SET folder_id = ?, name = ?, repo_url = ?, branch = ?, file_path = ?,
             schedule = ?, timeout_secs = ?, catch_up = ?, notify_on_failure = ?,
-            pinned_commit = ?, queue_cap = ?
+            pinned_commit = ?, queue_cap = ?, next_due_at = ?
          WHERE id = ?",
         folder_id,
         name,
         job.repo_url,
         job.branch,
         job.file_path,
-        options.schedule,
+        new_schedule,
         job.timeout_secs,
         options.catch_up,
         options.notify_on_failure,
         job.pinned_commit,
         job.queue_cap,
+        next_due,
         id
     )
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
+    Ok(())
+}
+
+fn trimmed(schedule: Option<&str>) -> Option<&str> {
+    schedule.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn next_due_on_change(
+    old_schedule: Option<&str>,
+    old_due: Option<i64>,
+    new_schedule: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+    tz: chrono_tz::Tz,
+) -> Result<Option<i64>> {
+    if trimmed(old_schedule) == trimmed(new_schedule) {
+        return Ok(old_due);
+    }
+    let Some(schedule) = trimmed(new_schedule) else {
+        return Ok(None);
+    };
+    let due = crate::scheduler::next_after(schedule, tz, now)?;
+    Ok(Some(due.timestamp()))
+}
+
+/// Saves a job's schedule and catch-up flag as of `now`, updating its next due time when the
+/// schedule changes.
+pub async fn update_schedule(
+    pool: &SqlitePool,
+    id: i64,
+    schedule: Option<&str>,
+    catch_up: Option<bool>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<()> {
+    let tz = crate::scheduler::timezone(pool).await?;
+    let existing = sqlx::query!(
+        "SELECT schedule, next_due_at, catch_up AS \"catch_up: bool\" FROM jobs WHERE id = ?",
+        id
+    )
+    .fetch_optional(pool)
+    .await?
+    .ok_or("That job no longer exists.")?;
+    let old_schedule = trimmed(existing.schedule.as_deref());
+    let new_schedule = trimmed(schedule);
+    let next_due = next_due_on_change(old_schedule, existing.next_due_at, new_schedule, now, tz)?;
+    sqlx::query!(
+        "UPDATE jobs SET schedule = ?, catch_up = ?, next_due_at = ? WHERE id = ?",
+        new_schedule,
+        catch_up.unwrap_or(existing.catch_up),
+        next_due,
+        id
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Sets a job's next scheduled time.
+pub async fn set_next_due_at(pool: &SqlitePool, id: i64, due: Option<i64>) -> Result<()> {
+    sqlx::query!("UPDATE jobs SET next_due_at = ? WHERE id = ?", due, id)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 

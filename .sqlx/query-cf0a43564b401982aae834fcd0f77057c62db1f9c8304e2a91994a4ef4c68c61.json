@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id, folder_id, name, repo_url, branch, file_path, schedule, timeout_secs,\n            catch_up AS \"catch_up: bool\", notify_on_failure AS \"notify_on_failure: bool\",\n            pinned_commit, queue_cap, last_config_error\n         FROM jobs ORDER BY id",
+  "query": "SELECT id, folder_id, name, repo_url, branch, file_path, schedule, timeout_secs,\n            catch_up AS \"catch_up: bool\", notify_on_failure AS \"notify_on_failure: bool\",\n            pinned_commit, queue_cap, last_config_error, next_due_at\n         FROM jobs ORDER BY id",
   "describe": {
     "columns": [
       {
@@ -145,6 +145,17 @@
             "name": "last_config_error"
           }
         }
+      },
+      {
+        "name": "next_due_at",
+        "ordinal": 13,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "next_due_at"
+          }
+        }
       }
     ],
     "parameters": {
@@ -163,8 +174,9 @@
       false,
       true,
       true,
+      true,
       true
     ]
   },
-  "hash": "fed0a1e6f7e937286bf9defe3410a5a65b7a6ed2a8d9bcdf3600169d4f93d254"
+  "hash": "cf0a43564b401982aae834fcd0f77057c62db1f9c8304e2a91994a4ef4c68c61"
 }

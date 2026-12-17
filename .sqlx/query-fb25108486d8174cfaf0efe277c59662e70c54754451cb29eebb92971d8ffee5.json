@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE jobs SET folder_id = ?, name = ?, repo_url = ?, branch = ?, file_path = ?,\n            schedule = ?, timeout_secs = ?, catch_up = ?, notify_on_failure = ?,\n            pinned_commit = ?, queue_cap = ?, next_due_at = ?\n         WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 13
+    },
+    "nullable": []
+  },
+  "hash": "fb25108486d8174cfaf0efe277c59662e70c54754451cb29eebb92971d8ffee5"
+}

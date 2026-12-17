@@ -1,0 +1,1 @@
+ALTER TABLE jobs ADD COLUMN next_due_at INTEGER;

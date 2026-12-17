@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE jobs SET schedule = ?, catch_up = ?, next_due_at = ? WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "45f0b98a9a643d10809004a834fca5bbf862e237bbc075ccb0b8588db7fdf01e"
+}

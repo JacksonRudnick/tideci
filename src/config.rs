@@ -63,13 +63,22 @@ fn file_config(data_dir: &Path) -> Result<FileConfig, String> {
 /// `queue_cap` in `tideci.toml`, else 10.
 pub fn queue_cap(data_dir: &Path, job_cap: Option<i64>) -> Result<i64, String> {
     if let Some(cap) = job_cap {
-        return Ok(cap);
+        return check_cap(cap, "The job's queue cap");
     }
     if let Some(value) = std::env::var_os("TIDE_QUEUE_CAP") {
         let value = value.to_string_lossy();
-        return value
+        let cap = value
             .parse()
-            .map_err(|_| format!("TIDE_QUEUE_CAP must be a whole number, not `{value}`"));
+            .map_err(|_| format!("TIDE_QUEUE_CAP must be a whole number, not `{value}`"))?;
+        return check_cap(cap, "TIDE_QUEUE_CAP");
     }
-    Ok(file_config(data_dir)?.queue_cap.unwrap_or(10))
+    let cap = file_config(data_dir)?.queue_cap.unwrap_or(10);
+    check_cap(cap, "queue_cap in tideci.toml")
+}
+
+fn check_cap(cap: i64, source: &str) -> Result<i64, String> {
+    if cap < 1 {
+        return Err(format!("{source} must be at least 1, not {cap}"));
+    }
+    Ok(cap)
 }
