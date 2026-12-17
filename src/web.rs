@@ -24,6 +24,7 @@ use crate::db::jobs::{self, FolderRow, JobRow, NewJob};
 use crate::db::runs;
 use crate::lifecycle::{self, Context};
 use crate::log::utc_timestamp;
+use crate::ssh;
 
 const SESSION_SECONDS: i64 = 30 * 24 * 60 * 60;
 const SESSION_COOKIE: &str = "tide_session";
@@ -94,6 +95,7 @@ struct SettingsPage<'a> {
     error: &'a str,
     saved: bool,
     settings: Settings,
+    ssh_public_key: String,
 }
 
 #[derive(Clone, Deserialize)]
@@ -843,6 +845,7 @@ async fn settings_page(State(app): State<App>, headers: HeaderMap) -> WebResult 
         return Ok(Redirect::to("/login").into_response());
     }
     let settings = settings_values(&app.pool).await.map_err(internal)?;
+    let ssh_public_key = ssh::public_key(&app.data_dir).unwrap_or_default();
     csrf_page(&app, &headers, |csrf| {
         render(SettingsPage {
             csrf,
@@ -850,6 +853,7 @@ async fn settings_page(State(app): State<App>, headers: HeaderMap) -> WebResult 
             error: "",
             saved: false,
             settings,
+            ssh_public_key,
         })
     })
     .await
@@ -869,12 +873,14 @@ async fn save_settings(
     }
     check_csrf(&app, &headers, &form.csrf)?;
     if let Err(error) = validate_settings(&mut form.settings) {
+        let ssh_public_key = ssh::public_key(&app.data_dir).unwrap_or_default();
         return render(SettingsPage {
             csrf: &form.csrf,
             section: "settings",
             error: &error,
             saved: false,
             settings: form.settings,
+            ssh_public_key,
         });
     }
     let mut tx = app.pool.begin().await.map_err(internal)?;
@@ -895,12 +901,14 @@ async fn save_settings(
         return Ok(Redirect::to("/login").into_response());
     };
     let secure = cookie_is_secure(Some(&form.settings.base_url), &headers, app.trust_proxy);
+    let ssh_public_key = ssh::public_key(&app.data_dir).unwrap_or_default();
     let response = render(SettingsPage {
         csrf: &form.csrf,
         section: "settings",
         error: "",
         saved: true,
         settings: form.settings,
+        ssh_public_key,
     })?;
     add_cookie(
         response,

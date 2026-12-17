@@ -63,7 +63,8 @@ pub fn fetch(
         branch,
         repo,
         &cache,
-    ])?;
+    ])
+    .map_err(auth_hint)?;
     git(&[
         "-C",
         &cache,
@@ -87,6 +88,18 @@ pub fn fetch(
         content,
         hash,
     })
+}
+
+/// Points an SSH authentication failure at the likely fix, since GitHub's raw error is unclear.
+fn auth_hint(error: String) -> String {
+    if error.contains("Permission denied (publickey)") {
+        format!(
+            "{error}\nAdd tideci's SSH public key to GitHub (run `tide public-key`), \
+             or use the repository's HTTPS URL if it is public."
+        )
+    } else {
+        error
+    }
 }
 
 /// Runs git with a scrubbed environment: none of the daemon's env, and no user or system git
@@ -223,5 +236,20 @@ mod tests {
             .expect("the fetch succeeded");
         assert!(error.contains("the daemon stopped"), "{error:?}");
         let _ = fs::remove_dir_all(cleanup);
+    }
+}
+
+#[cfg(test)]
+mod hint_tests {
+    use super::auth_hint;
+
+    #[test]
+    fn ssh_permission_errors_mention_the_public_key_and_https() {
+        let message = auth_hint(
+            "git clone failed: git@github.com: Permission denied (publickey).".to_string(),
+        );
+        assert!(message.contains("tide public-key"));
+        assert!(message.contains("HTTPS"));
+        assert_eq!(auth_hint("other".into()), "other");
     }
 }

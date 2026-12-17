@@ -166,3 +166,19 @@ if (document.querySelector('[data-since]')) {
   tickElapsed();
   setInterval(tickElapsed, 1000);
 }
+
+document.addEventListener('click', async event => {
+  const button = event.target.closest('[data-copy-target]');
+  if (!button) return;
+  const input = document.getElementById(button.dataset.copyTarget);
+  if (!input) return;
+  try {
+    await navigator.clipboard.writeText(input.value);
+    const old = button.textContent;
+    button.textContent = 'Copied';
+    setTimeout(() => { button.textContent = old; }, 1200);
+  } catch (_) {
+    input.select();
+  }
+});
+
