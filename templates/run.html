@@ -1,0 +1,40 @@
+{% extends "app.html" %}
+{% block title %}{{ job_name }} #{{ number }} · tideci{% endblock %}
+{% block crumb %}<a href="/jobs/{{ job_id }}">{{ job_name }}</a> / Run #{{ number }}{% endblock %}
+{% block actions %}
+{% if can_cancel %}<form method="post" action="/runs/{{ id }}/cancel"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="next" value="/runs/{{ id }}"><button class="btn btn-danger" type="submit">Cancel run</button></form>{% endif %}
+{% endblock %}
+{% block main %}
+<div class="heading">
+  <div><h1>{{ job_name }} <span class="minor">#{{ number }}</span></h1><p>Started {{ started }} · {{ elapsed }}</p></div>
+  <span class="badge {{ status_class }}">{{ status_label }}</span>
+</div>
+{% if !error.is_empty() %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+{% if !warning.is_empty() %}<p class="notice">{{ warning }}</p>{% endif %}
+{% if cancelling %}<p class="notice">Cancellation requested. The run will stop shortly.</p>{% endif %}
+{% if !failed_step.is_empty() %}<p class="notice">Failed step: {{ failed_step }}</p>{% endif %}
+<div class="detail-grid">
+  <section>
+    <div class="section-head"><h2>Log</h2></div>
+    {% if log.is_empty() %}<div class="panel empty"><p>No log output yet.</p></div>{% else %}<pre class="log">{{ log }}</pre>{% endif %}
+  </section>
+  <section>
+    <div class="section-head"><h2>Steps</h2><span>{{ steps.len() }}</span></div>
+    {% if steps.is_empty() %}
+    <div class="panel empty"><p>No steps recorded yet.</p></div>
+    {% else %}
+    <div class="panel">
+      {% for step in steps %}
+      <div class="step"><span class="step-name">{{ step.index }}. {{ step.name }}</span><span class="step-end"><span class="minor">{{ step.duration }}</span> <span class="badge {{ step.status_class }}">{{ step.status_label }}</span></span></div>
+      {% endfor %}
+    </div>
+    {% endif %}
+    <div class="section-head run-info-head"><h2>Run details</h2></div>
+    <div class="panel panel-pad"><dl class="details">
+      <dt>Trigger</dt><dd>{{ trigger }}</dd>
+      <dt>Commit</dt><dd><code>{{ commit }}</code></dd>
+      {% for p in params %}<dt>{{ p.name }}</dt><dd>{{ p.value }}</dd>{% endfor %}
+    </dl></div>
+  </section>
+</div>
+{% endblock %}

@@ -24,6 +24,7 @@ impl Daemon {
         let child = configure(
             Command::new(env!("CARGO_BIN_EXE_tide"))
                 .arg("serve")
+                .env("TIDE_LISTEN", "localhost:0")
                 .env("TIDE_DATA_DIR", data),
         )
         .spawn()
@@ -193,6 +194,74 @@ fn a_queued_run_is_picked_up_and_passes() {
     assert!(log.contains("job game run 1 id 1"), "{log}");
     assert!(log.contains("commit "), "{log}");
     assert!(log.contains("status: passed"), "{log}");
+    drop(daemon);
+}
+
+#[test]
+fn an_invalid_log_limit_reports_the_setting_error() {
+    let (root, url) = setup(
+        "invalid_log_limit",
+        r#"return { steps = { { name = "hello", run = { "sh", "-c", "true" } } } }"#,
+    );
+    let data = root.join("data");
+    assert!(
+        dev(&data, &["create-job", "output", "--repo", &url])
+            .status
+            .success()
+    );
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let pool =
+            sqlx::SqlitePool::connect(&format!("sqlite:{}", data.join("tideci.db").display()))
+                .await
+                .unwrap();
+        sqlx::query("INSERT INTO settings (key, value) VALUES ('max_log_mb', '0')")
+            .execute(&pool)
+            .await
+            .unwrap();
+    });
+    let daemon = Daemon::start(&data);
+    let number = queue(&data, "output");
+    assert!(wait_for_run(&data, "output", number).contains(" failed "));
+    let shown = text(&dev(&data, &["show-run", "output", "1"]));
+    assert!(
+        shown.contains("max_log_mb must be between 1 and 1024"),
+        "{shown}"
+    );
+    assert!(!shown.contains("cannot create the run log"), "{shown}");
+    drop(daemon);
+}
+
+#[test]
+fn configured_log_limit_is_enforced_while_the_process_finishes() {
+    let (root, url) = setup(
+        "configured_log_limit",
+        r#"return { steps = { { name = "output", run = { "sh", "-c", "yes 12345678901234567890123456789012345678901234567890 | head -n 30000" } } } }"#,
+    );
+    let data = root.join("data");
+    assert!(
+        dev(&data, &["create-job", "output", "--repo", &url])
+            .status
+            .success()
+    );
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let pool =
+            sqlx::SqlitePool::connect(&format!("sqlite:{}", data.join("tideci.db").display()))
+                .await
+                .unwrap();
+        sqlx::query("INSERT INTO settings (key, value) VALUES ('max_log_mb', '1')")
+            .execute(&pool)
+            .await
+            .unwrap();
+    });
+    let daemon = Daemon::start(&data);
+    let number = queue(&data, "output");
+    assert!(wait_for_run(&data, "output", number).contains(" passed "));
+    let log = run_log(&data, 1, number);
+    assert!(
+        log.contains("log truncated"),
+        "the configured cap must be enforced"
+    );
+    assert!(log.len() < 1_100_000, "log exceeded its cap: {}", log.len());
     drop(daemon);
 }
 

@@ -1,0 +1,15 @@
+{% extends "app.html" %}
+{% block title %}Jobs · tideci{% endblock %}
+{% block crumb %}Jobs{% endblock %}
+{% block actions %}
+<a class="btn" href="/folders/new">New folder</a>
+<a class="btn btn-primary" href="/jobs/new">New job</a>
+{% endblock %}
+{% block main %}
+<div class="heading">
+  <div><h1>Jobs &amp; folders</h1><p>Expand a folder or open a job.</p></div>
+  <div class="search"><label class="secondary" for="jobs-search">Search jobs</label><input id="jobs-search" data-tree-search="jobs-tree" placeholder="Job or folder name" autocomplete="off"></div>
+</div>
+<div id="jobs-tree">{{ tree|safe }}</div>
+<p class="hint tree-counts">{{ job_count }} · {{ folder_count }}</p>
+{% endblock %}

@@ -11,51 +11,51 @@ Size: **S** = an evening or two, **M** = about a week of evenings, **L** = more 
 Goal: a job file runs correctly from the command line. Everything later builds on this, so it's worth getting it solid.
 
 ### M0 — Repo setup (S)
-- [ ] Cargo project: package `tideci`, binary `tide`
-- [ ] `rust-toolchain.toml`, `.gitignore`, `.dockerignore`, LICENSE, README stub
-- [ ] CLI skeleton with `clap`: `tide run <file>`, `tide serve` (empty for now)
-- [ ] CI: fmt, clippy, test
+- [x] Cargo project: package `tideci`, binary `tide`
+- [x] `rust-toolchain.toml`, `.gitignore`, `.dockerignore`, LICENSE, README stub
+- [x] CLI skeleton with `clap`: `tide run <file>`, `tide serve` (empty for now)
+- [x] CI: fmt, clippy, test
 
 **Done when:** `cargo test` and CI pass on an empty project.
 
 ### M1 — Load and validate job files (M)
-- [ ] Lua state with sandbox (§4.6): only allowed libraries, memory limit
-- [ ] `required()` marker as Rust userdata
-- [ ] Loader (§4.7): result must be a table, known keys only, check `params`, `steps`, `always`
-- [ ] Steps read in order as a proper list. Gaps and non-list tables are errors
-- [ ] Placeholder parsing (§4.3): split arguments into text and param references, unknown names are errors
-- [ ] Collect all errors, with file and line where Lua gives one
-- [ ] `tide run --check <file>` prints the parsed job or all errors
-- [ ] Test fixtures: valid files, each kind of mistake, a file with 3 mistakes
+- [x] Lua state with sandbox (§4.6): only allowed libraries, memory limit
+- [x] `required()` marker as Rust userdata
+- [x] Loader (§4.7): result must be a table, known keys only, check `params`, `steps`, `always`
+- [x] Steps read in order as a proper list. Gaps and non-list tables are errors
+- [x] Placeholder parsing (§4.3): split arguments into text and param references, unknown names are errors
+- [x] Collect all errors, with file and line where Lua gives one
+- [x] `tide run --check <file>` prints the parsed job or all errors
+- [x] Test fixtures: valid files, each kind of mistake, a file with 3 mistakes
 
 **Done when:** every fixture gives the expected result, and error messages are readable without looking at the code.
 
 **Watch out:** reading tables with `pairs` gives random order. Use list-style reading for `steps`.
 
 ### M2 — Run steps (M)
-- [ ] Fresh Lua state per run, with `ctx` built from file defaults
-- [ ] Command-list steps: fill placeholders, run without a shell
-- [ ] Function steps: call with `ctx`
-- [ ] `cmd` (with `opts.capture`), `log`, `notify` (stub that just logs) as globals, erroring during load
-- [ ] `ctx.job` (not `ctx.task`)
-- [ ] Run-level info stored as Lua app data (§7.5)
-- [ ] First failed step stops the run. `always` runs at the end with `ctx.status` and `ctx.failed_step`
-- [ ] `tide run <file>` runs in the current folder, logs to the terminal
-- [ ] `--param name=value` flag to override params
+- [x] Fresh Lua state per run, with `ctx` built from file defaults
+- [x] Command-list steps: fill placeholders, run without a shell
+- [x] Function steps: call with `ctx`
+- [x] `cmd` (with `opts.capture`), `log`, `notify` (stub that just logs) as globals, erroring during load
+- [x] `ctx.job` (not `ctx.task`)
+- [x] Run-level info stored as Lua app data (§7.5)
+- [x] First failed step stops the run. `always` runs at the end with `ctx.status` and `ctx.failed_step`
+- [x] `tide run <file>` runs in the current folder, logs to the terminal
+- [x] `--param name=value` flag to override params
 
 **Done when:** `examples/jobs/hello.lua` and a fake build job run end to end, failures stop at the right step, and `always` sees the right status.
 
 ### M3 — Solid process handling (M)
-- [ ] Pipes for stdout and stderr, read on two threads at the same time
-- [ ] Line handling: number and timestamp each line, one shared `mask` function for every outward path
+- [x] Pipes for stdout and stderr, read on two threads at the same time
+- [x] Line handling: number and timestamp each line, one shared `mask` function for every outward path
 - [x] Scrubbed child environment (`PATH`, `LANG`, and a fresh temporary `HOME` per run; the job's own folder from M4; job env vars come with M4 and M8)
-- [ ] Per-run log size cap that keeps draining the pipes
-- [ ] Each child in its own process group
-- [ ] Deadline and cancel flag, checked in the `cmd` wait loop
-- [ ] Lua instruction hook checking the deadline and cancel flag (§4.6)
-- [ ] Kill the whole process group on timeout or cancel, reap it
-- [ ] `always` grace period after a timeout
-- [ ] Ctrl+C in `tide run` acts as cancel
+- [x] Per-run log size cap that keeps draining the pipes
+- [x] Each child in its own process group
+- [x] Deadline and cancel flag, checked in the `cmd` wait loop
+- [x] Lua instruction hook checking the deadline and cancel flag (§4.6)
+- [x] Kill the whole process group on timeout or cancel, reap it
+- [x] `always` grace period after a timeout
+- [x] Ctrl+C in `tide run` acts as cancel
 
 **Done when these tests pass:**
 - a process printing a lot to both stdout and stderr finishes (no hang)
@@ -117,23 +117,26 @@ Goal: tideci runs as a service, stores jobs and runs, and fetches job files from
 Goal: you can do everything from the browser.
 
 ### M7 — Auth and setup (M)
-- [ ] axum app, askama templates, htmx vendored, static files embedded
-- [ ] Setup code printed on first start, setup page (account + §2.1 settings)
-- [ ] argon2id passwords, session cookies with hashed tokens
-- [ ] `tide reset-password` (also deletes all sessions)
-- [ ] Login and logout, with per-IP failed-login throttling. Every other page requires a login
-- [ ] Setup code is single-use, and `/setup` returns 404 once setup is complete
+- [x] axum app, askama templates, embedded static files (htmx deferred until an interaction needs it; setup uses a small JS file)
+- [x] Setup code printed on first start, setup page (account + §2.1 settings)
+- [x] argon2id passwords, session cookies with hashed tokens
+- [x] `tide reset-password` (also deletes all sessions)
+- [x] Login and logout, with per-IP failed-login throttling. Every other page requires a login
+- [x] Setup code is single-use, and `/setup` returns 404 once setup is complete
 
 **Done when:** a fresh data folder walks you through setup, the setup page refuses a wrong code, and a reset password works.
 
 ### M8 — Jobs and runs in the browser (L)
-- [ ] Folder tree with last status
-- [ ] Create, rename, move, and delete folders and jobs (delete blocked while running, non-empty folders refused)
-- [ ] Job page: all settings, env and param overrides with secret toggles, orphaned overrides, config errors
-- [ ] Refresh button (fetch + validate without running)
-- [ ] Run Now dialog with editable params and optional job file version
-- [ ] Run history and run page (static log for now)
-- [ ] Cancel button
+- [x] Responsive app shell and navigation: Overview, Running, Jobs, Settings; Overview is the landing page
+- [x] Overview with folder directory and Running now side by side on desktop, stacked on mobile
+- [x] Expandable terminal-style folder tree with latest job statuses; folders optional, jobs may sit at the top level
+- [x] Create, rename, move, and delete folders and jobs (delete blocked while running, non-empty folders refused)
+- [x] Create job form with tideci folder selector modal: searchable expandable tree plus "No folder" / top-level choice
+- [x] Running view with active and queued runs, current step, elapsed time, live-log link, and Cancel
+- [x] Job page with Runs tab first (history + prominent Run job action) and Configuration second tab (all settings, env and param overrides with secret toggles, orphaned overrides, config errors)
+- [x] Refresh button (fetch + validate without running)
+- [x] Dedicated Run job page with prefilled editable params and optional job file version
+- [x] Run history and run page with static log and step list (live log in M9)
 
 **Done when:** you can set up and run your Game of Life job entirely from the browser.
 
@@ -141,6 +144,7 @@ Goal: you can do everything from the browser.
 - [ ] Broadcast registry keyed by run ID
 - [ ] SSE route: subscribe, send the file, then live lines, skipping duplicate line numbers
 - [ ] End event when the run finishes
+- [ ] Run log follows new output and pauses when scrolled up, with a Resume following control
 - [ ] nginx config with `proxy_buffering off`, tested behind the proxy
 
 **Done when:** opening a run halfway through shows the full log with no gaps or duplicates, and it works through nginx.
@@ -178,7 +182,7 @@ Goal: jobs run on their own and tell you when something breaks. **After this pha
 ## Phase 5 — Polish
 
 ### M13 — Run details (M)
-- [ ] Step list with status and timing on the run page
+- [ ] Step timing and failure details on the run page
 - [ ] "View job file" for the version used, diff against the previous version
 - [ ] Workspace browser: read-only, path checks (§10.2), wipe button
 - [ ] Retention cleanup task (age or last 10 runs per job, prune unreferenced file versions)

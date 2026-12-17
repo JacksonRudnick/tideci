@@ -1,0 +1,13 @@
+{% extends "app.html" %}
+{% block title %}Settings · tideci{% endblock %}
+{% block crumb %}Settings{% endblock %}
+{% block main %}
+<div class="heading"><div><h1>Settings</h1><p>Manage settings for this tideci server.</p></div></div>
+<form class="settings forms" method="post" action="/settings"><input type="hidden" name="csrf" value="{{ csrf }}">
+{% if !error.is_empty() %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+{% if saved %}<p class="success" role="status">Settings saved.</p>{% endif %}
+<section class="form-section"><div><h2>Server</h2><p class="hint">The address used for links and secure sessions.</p></div><div class="field"><label for="settings-url">Base URL</label><input id="settings-url" name="base_url" type="url" value="{{ settings.base_url }}" required></div></section>
+<section class="form-section"><div><h2>Runs and logs</h2><p class="hint">Limits that apply to jobs on this server.</p></div><div class="form-grid"><div class="field"><label for="settings-concurrency">Max concurrent runs</label><input id="settings-concurrency" name="max_concurrent" type="number" min="1" max="256" value="{{ settings.max_concurrent }}" required></div><div class="field"><label for="settings-log">Max log size (MiB)</label><input id="settings-log" name="max_log_mb" type="number" min="1" max="1024" value="{{ settings.max_log_mb }}" required></div></div></section>
+<section class="form-section"><div><h2>Upcoming features</h2><p class="hint">These values can be saved now; the features do not run yet.</p></div><p class="future">Scheduling and log retention cleanup are not available yet.</p><div class="form-grid"><div class="field"><label for="settings-timezone">Timezone</label><input id="settings-timezone" name="timezone" value="{{ settings.timezone }}" required></div><div class="field"><label for="settings-retention">Log retention (days)</label><input id="settings-retention" name="retention_days" type="number" min="1" max="36500" value="{{ settings.retention_days }}" required></div></div></section>
+<div class="btn-row"><button class="btn btn-primary" type="submit">Save settings</button></div></form>
+{% endblock %}

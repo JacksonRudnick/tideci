@@ -142,7 +142,7 @@ return {
   1. file default
   2. trigger value (none in v1)
   3. saved UI override
-  4. Run Now value (one run only)
+  4. Run job value (one run only)
 - A param removed from the file leaves its saved override **orphaned**. The UI shows it as unused with a delete button.
 - Params can be marked **secret** in the UI: hidden after saving, masked in logs.
 - The code commit a job builds is just a param the job uses itself. tideci does not check out code.
@@ -227,7 +227,7 @@ At run time the file is loaded again in a fresh state on the run's thread (§7.1
 - **What gets used:**
   - not pinned → newest commit on the branch
   - pinned → that commit
-  - Run Now can set a one-time job file version (commit)
+  - Run job can set a one-time job file version (commit)
 - **Change detection:** compare the commit hash and a SHA-256 of the file contents with the saved copy. If they're unchanged, use the saved `job.lua`.
 - **Fetch fails** (network, GitHub down): use the saved copy and write a warning at the top of the run log. Unpinned jobs use their current version; pinned jobs use the saved copy of their commit, found in `job_commits`. Only a fetch of the newest commit moves the current version: a pinned or one-off run's commit does not. If there is no saved copy, the run fails with a clear message.
 - Each fetched version is stored once in `job_file_versions` (only when the content changed), and each commit it was fetched at is recorded in `job_commits`. Every run points at the version it used, so the run page can show the file and a diff against the previous version.
@@ -347,27 +347,36 @@ A scheduled trigger over the queue cap is recorded directly as `skipped` and nev
 
 ## 10. Web UI
 
-Stack: axum + askama templates + htmx. SSE for live logs.
+Stack: axum + askama templates, with small plain JavaScript files where needed. htmx is deferred until an interactive screen needs it. SSE for live logs.
+
+Direction: the selected **Compact library** concept in `docs/ui-concepts.html`: a warm, structured operational interface with restrained red accents, dense but readable rows, a terminal-style folder tree, and clear status colours. It must stay easy to read and work on desktop and mobile. `docs/ui-concepts.html` contains static design mockups, not the running app.
 
 ### 10.1 Auth
 
-- One user.
-- **First start:** tideci prints a one-time setup code to its log. The setup page requires that code, then creates the account and asks for the settings in §2.1. The code is single-use, and `/setup` returns 404 once setup is complete.
-- Failed logins are throttled with an increasing delay per source IP (`X-Forwarded-For` is used only when trust proxy is on).
-- Passwords are hashed with argon2id.
-- Sessions use a random token in an `HttpOnly`, `SameSite=Lax` cookie (`Secure` when behind HTTPS), lasting 30 days. Only the token's hash is stored.
-- `tide reset-password`, run with `docker exec`, resets the password from the command line and deletes all existing sessions.
+- One user, with multiple simultaneous browser sessions allowed.
+- **First start:** tideci prints a one-time setup code to its log. The code rotates on restart until setup completes. Setup is two steps: account first, then server settings. Existing jobs and runs are preserved. The code is single-use, and `/setup` returns 404 once setup is complete. If setup fails validation on the server, non-secret values are kept and passwords must be re-entered.
+- Failed login and setup attempts are throttled with an increasing delay per source IP (`X-Forwarded-For` is used only when trust proxy is on).
+- Passwords are hashed with argon2id and must be at least 12 characters, with no composition rules.
+- Sessions use a random token in an `HttpOnly`, `SameSite=Lax` cookie (`Secure` when the configured base URL uses HTTPS), with a fixed 30-day expiry from login. Only the token's hash is stored. Logout revokes the current session.
+- State-changing requests require a matching `Origin` header and a CSRF token bound to the session. The CSRF cookie follows the same `Secure` rule as the session cookie.
+- The server listens on localhost by default. Base URLs must use HTTPS except for localhost development. Forwarded addresses and protocol are trusted only when `trust_proxy` is enabled; restrict direct access to the listener when using a proxy.
+- `tide reset-password`, run with `docker exec -it`, prompts in an interactive terminal, resets the password and deletes all existing sessions.
+- `tide set-base-url`, run locally, corrects an incorrect base URL without signing in.
 
 ### 10.2 Pages
 
-- **Folder tree:** folders and jobs, with each job's last status and next run.
-- **Job page:** settings (repo, branch, file path, schedule, timeout, env, param overrides, catch-up, notify, pin, queue cap override), last good params, config errors, skipped scheduled triggers, workspace size, buttons for Run Now, Refresh, wipe workspace, and delete.
+Navigation is a sidebar with **Overview**, **Running**, **Jobs**, and **Settings**. After login the user lands on Overview. On mobile the sidebar becomes a top navigation and sections stack.
+
+- **Overview:** the folder directory and currently running jobs together. On desktop they sit side by side; on mobile they stack. Includes job search, New job, and running entries with status, current step, elapsed time, and a link to the run.
+- **Folder tree:** expandable terminal-style tree with folders optional; jobs can also sit at the top level. Shows each job's latest status. The Jobs page adds search and New folder / New job actions.
+- **Create job:** form for job name, tideci folder, repo URL, branch, and job file. Choosing a folder opens a searchable folder-selector modal with the same expandable tree and a "No folder" / top-level choice. This selects a tideci folder, not a directory in the Git repository.
+- **Job page:** opens on the **Runs** tab with recent runs (number, status, trigger, commit, duration) and a prominent **Run job** action. **Configuration** is a second tab containing repo, branch, file path, schedule, timeout, env vars, param overrides, catch-up, notify, pin, queue cap override, config errors, and workspace actions. Save and Refresh live there.
 - **Job and folder delete:** blocked while the job is running. A confirm dialog shows the run count. Queued runs are discarded, and DB rows and `jobs/<id>/` are removed. Non-empty folders can't be deleted.
-- **Run Now dialog:** final params, prefilled and editable for this run. Optional job file version.
-- **Run history:** per job, with number, status, trigger, commit, and duration.
-- **Run page:** step list with statuses, live or finished log, params used, a "view job file" link, and a diff against the previous version.
+- **Run job:** a dedicated page, not a modal, even for jobs with no parameters. Shows prefilled, editable params for this run (secret fields masked), an optional job file version, Start run, and Cancel.
+- **Running:** active runs and queued jobs. Each active entry shows the current step, elapsed time, a link to the live log, and Cancel.
+- **Run page:** step list with statuses, live or finished log, params used, a "view job file" link, and a diff against the previous version. The log follows new output automatically and pauses when the user scrolls up, with a Resume following control.
 - **Workspace browser:** read-only tree and text file viewer. Every requested path is resolved (including `..` and symlinks) and must stay inside the job's `workspace/`. Text files only, capped at 1 MiB; larger files show only their size, binary files show "binary file". Files are shown as written, with no secret masking.
-- **Settings:** base URL, timezone, max concurrent runs, retention, ntfy, SSH public key, known hosts, export/import.
+- **Settings:** currently base URL, timezone (upcoming scheduling), max concurrent runs, max log size, and retention (upcoming cleanup). Future: ntfy, SSH public key, known hosts, export/import.
 
 ---
 
@@ -519,14 +528,14 @@ Uses sqlx, WAL mode, and numbered migration files.
 
 ## 13. Module layout
 
-As built in phase 2. The phase 3 web modules and the notifier are still to come.
+As built after M7. The jobs UI, scheduler, live logs, imports and notifier are still to come.
 
 ```
 src/
   main.rs            module declarations
-  cli.rs             `tide run`, `tide serve`, `tide dev`, `tide public-key`, exit codes
-  config.rs          data folder, layout folders, queue cap (env, tideci.toml)
-  server.rs          `tide serve`: startup, shutdown signals, runs the dispatcher
+  cli.rs             `tide run`, `tide serve`, `tide dev`, recovery commands, exit codes
+  config.rs          data folder, layout folders, listen/proxy settings, queue cap (env, tideci.toml)
+  server.rs          `tide serve`: startup, shutdown signals, web server, dispatcher
   dispatcher.rs      queue, concurrency limit, one run per job, cancel, shutdown
   lifecycle.rs       one run from fetch to final status (§7.4)
   supervisor.rs      follows the job process: stops, kills, step events, the log
@@ -543,16 +552,19 @@ src/
   git.rs             partial sparse clone, fetch of the job file (§5.2)
   ssh.rs             tideci's key, built-in known_hosts, GIT_SSH_COMMAND
   dev.rs             `tide dev` commands
+  recovery.rs        `tide reset-password` and `tide set-base-url`
+  web.rs             web server: setup, login/logout, settings, folders/jobs/runs pages, CSRF, throttling
   db/
     mod.rs           pool, WAL, migrations, time helper
     migrations/      0001_init.sql (§12 tables), 0002_cancel.sql, 0003_job_commits.sql
     jobs.rs          folders, jobs, env, overrides, params, job file versions
     runs.rs          queue, claims, run steps and params, cancel requests
-    settings.rs      settings table (max_concurrent)
+    settings.rs      settings table (concurrency and server settings)
 .sqlx/               committed query data, checked in CI
+templates/            Askama templates, CSS, and small page scripts
 ```
 
-Not yet built: `scheduler.rs`, `logs.rs` (live broadcast, retention), `notify/`, `export.rs`, `web/`, `templates/`, `static/`.
+Not yet built: `scheduler.rs`, `logs.rs` (live broadcast, retention), `notify/`, and `export.rs`.
 
 ## 14. Build order
 
@@ -563,7 +575,7 @@ Each milestone ends with something you can run.
 3. **Database and jobs.** Migrations, folders, jobs, env, overrides. A dev-only way to create jobs.
 4. **Git.** Key generation, known_hosts, partial clone, fetch on run, versions, pinning, fetch-fail fallback.
 5. **Dispatcher.** Queue in the database, concurrency limit, run lifecycle, statuses, crash recovery, shutdown.
-6. **Web basics.** Setup code, login, folder tree, job page, Run Now, run history.
+6. **Web basics.** Setup code, login, folder tree, job page, Run job page, run history.
 7. **Live logs.** Broadcast registry and SSE.
 8. **Scheduler.** Cron, timezone, next run preview, catch-up, overlap folding.
 9. **Notifications.** Notifier trait, ntfy, first-failure-of-streak alerts.

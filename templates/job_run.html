@@ -1,0 +1,35 @@
+{% extends "app.html" %}
+{% block title %}Run {{ job_name }} · tideci{% endblock %}
+{% block crumb %}<a href="/jobs">Jobs</a> / <a href="/jobs/{{ job_id }}">{{ path }}</a> / Run job{% endblock %}
+{% block main %}
+<div class="heading"><div><h1>Run {{ job_name }}</h1><p>Review the parameters and job file version for this run.</p></div></div>
+<div class="forms">
+  <form method="post" action="/jobs/{{ job_id }}/run">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <section class="form-section">
+      <div><h2>Parameters</h2><p class="hint">Values below apply to this run only.</p></div>
+      {% if params.is_empty() %}
+      <p class="hint">This job has no parameters.</p>
+      {% else %}
+      {% for p in params %}
+      <div class="field">
+        <label for="param-{{ loop.index }}">{{ p.name }}</label>
+        <input id="param-{{ loop.index }}" name="param:{{ p.name }}" type="{{ p.input_type }}" value="{{ p.value }}" placeholder="{{ p.placeholder }}"{% if p.required %} required{% endif %} autocomplete="off">
+        {% if p.secret %}<p class="hint">Secret value; not shown in the log.</p>{% endif %}
+      </div>
+      {% endfor %}
+      {% endif %}
+    </section>
+    <section class="form-section">
+      <div class="field"><label for="run-version">Job file version</label>
+        <select id="run-version" name="version">
+          <option value="">Current version (latest or pinned)</option>
+          {% for v in versions %}<option value="{{ v.commit }}">{{ v.short }} · fetched {{ v.fetched }}</option>{% endfor %}
+        </select>
+        <p class="hint">Run a saved version once without changing the job's current version.</p>
+      </div>
+    </section>
+    <div class="btn-row"><button class="btn btn-primary" type="submit">Start run</button><a class="btn" href="/jobs/{{ job_id }}">Cancel</a></div>
+  </form>
+</div>
+{% endblock %}

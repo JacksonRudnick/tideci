@@ -1,0 +1,1412 @@
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+struct Server {
+    child: Child,
+    address: String,
+    data: PathBuf,
+}
+
+impl Server {
+    fn start(name: &str) -> Self {
+        Self::start_with_proxy(name, false)
+    }
+
+    fn start_with_proxy(name: &str, trust_proxy: bool) -> Self {
+        Self::launch(name, None, Some(trust_proxy))
+    }
+
+    fn start_with_toml(name: &str, toml: &str) -> Self {
+        Self::launch(name, Some(toml), None)
+    }
+
+    fn launch(name: &str, toml: Option<&str>, env_trust_proxy: Option<bool>) -> Self {
+        let data = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+        let _ = fs::remove_dir_all(&data);
+        fs::create_dir_all(&data).unwrap();
+        if let Some(toml) = toml {
+            fs::write(data.join("tideci.toml"), toml).unwrap();
+        }
+        let log = File::create(data.join("server.log")).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tide"));
+        command
+            .arg("serve")
+            .env("TIDE_DATA_DIR", &data)
+            .stdout(Stdio::from(log))
+            .stderr(Stdio::null());
+        match env_trust_proxy {
+            Some(trust_proxy) => {
+                command.env("TIDE_LISTEN", "localhost:0").env(
+                    "TIDE_TRUST_PROXY",
+                    if trust_proxy { "true" } else { "false" },
+                );
+            }
+            None => {
+                command
+                    .env_remove("TIDE_LISTEN")
+                    .env_remove("TIDE_TRUST_PROXY");
+            }
+        }
+        let child = command.spawn().unwrap();
+        let mut server = Self {
+            child,
+            address: String::new(),
+            data,
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let log = fs::read_to_string(server.data.join("server.log")).unwrap();
+            if let Some(address) = log
+                .lines()
+                .find_map(|line| line.strip_prefix("Web UI listening on http://"))
+            {
+                server.address = address.to_owned();
+                break;
+            }
+            if let Some(status) = server.child.try_wait().unwrap() {
+                panic!("server exited before listening: {status}");
+            }
+            assert!(Instant::now() < deadline, "server never started listening");
+            thread::sleep(Duration::from_millis(50));
+        }
+        server
+    }
+
+    fn request(&self, method: &str, path: &str, cookie: &str, body: &str) -> String {
+        self.request_from(method, path, cookie, body, "http://localhost")
+    }
+
+    fn request_from(
+        &self,
+        method: &str,
+        path: &str,
+        cookie: &str,
+        body: &str,
+        origin: &str,
+    ) -> String {
+        self.request_with_host(method, path, cookie, body, origin, "localhost")
+    }
+
+    fn request_with_host(
+        &self,
+        method: &str,
+        path: &str,
+        cookie: &str,
+        body: &str,
+        origin: &str,
+        host: &str,
+    ) -> String {
+        self.send(&format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\nCookie: {cookie}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()))
+    }
+
+    fn send(&self, request: &str) -> String {
+        let mut stream = TcpStream::connect(&self.address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    }
+
+    fn setup_code(&self) -> String {
+        let log = fs::read_to_string(self.data.join("server.log")).unwrap();
+        log.lines()
+            .find_map(|line| line.strip_prefix("Setup code: "))
+            .expect("setup code in log")
+            .to_owned()
+    }
+
+    fn complete_setup(&self) -> String {
+        self.complete_setup_with_url("http%3A%2F%2Flocalhost%3A8080")
+    }
+
+    fn complete_setup_with_url(&self, base_url: &str) -> String {
+        let page = self.request("GET", "/setup", "", "");
+        let token = csrf(&page);
+        let cookie = header(&page, "set-cookie")
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let body = format!(
+            "csrf={token}&code={}&username=admin&password=correct-horse-battery&confirm=correct-horse-battery&base_url={base_url}&timezone=UTC&max_concurrent=2&max_log_mb=50&retention_days=30",
+            self.setup_code()
+        );
+        let result = self.request("POST", "/setup", &cookie, &body);
+        assert!(result.starts_with("HTTP/1.1 303"), "setup did not redirect");
+        header(&result, "set-cookie")
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned()
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn header(response: &str, name: &str) -> String {
+    response
+        .lines()
+        .find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_owned())
+        })
+        .unwrap_or_else(|| panic!("missing {name} header"))
+}
+
+fn csrf(response: &str) -> String {
+    let start = response.find("name=\"csrf\" value=\"").expect("csrf field")
+        + "name=\"csrf\" value=\"".len();
+    response[start..].split('"').next().unwrap().to_owned()
+}
+
+#[test]
+fn listen_address_can_be_set_in_the_data_folder_config() {
+    let server = Server::start_with_toml(
+        "web_toml_listen",
+        "listen = \"localhost:0\"\ntrust_proxy = false\n",
+    );
+    let address: std::net::SocketAddr = server.address.parse().unwrap();
+    assert_ne!(
+        address.port(),
+        8080,
+        "configured ephemeral port was not used"
+    );
+    assert!(
+        server
+            .request("GET", "/setup", "", "")
+            .starts_with("HTTP/1.1 200")
+    );
+}
+
+#[test]
+fn shutdown_does_not_wait_for_an_incomplete_http_request() {
+    let mut server = Server::start("web_shutdown_incomplete_request");
+    let mut client = TcpStream::connect(&server.address).unwrap();
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n")
+        .unwrap();
+    thread::sleep(Duration::from_millis(100));
+    // SAFETY: the PID belongs to the server child owned by this test.
+    assert_eq!(
+        unsafe { libc::kill(server.child.id() as i32, libc::SIGTERM) },
+        0
+    );
+    let deadline = Instant::now() + Duration::from_secs(7);
+    loop {
+        if let Some(status) = server.child.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "an incomplete HTTP request blocked shutdown"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn setup_page_uses_a_restrictive_content_security_policy() {
+    let server = Server::start("web_security_headers");
+    let page = server.request("GET", "/setup", "", "");
+    let policy = header(&page, "content-security-policy");
+    assert!(policy.contains("script-src 'self'") && !policy.contains("unsafe-inline"));
+    assert!(policy.contains("frame-ancestors 'none'"));
+    assert_eq!(header(&page, "referrer-policy"), "same-origin");
+    assert!(page.contains("src=\"/setup.js\""));
+    assert!(
+        server
+            .request("GET", "/setup.js", "", "")
+            .starts_with("HTTP/1.1 200")
+    );
+}
+
+#[test]
+fn fresh_server_offers_setup() {
+    let server = Server::start("web_fresh_setup");
+    let response = server.request("GET", "/setup", "", "");
+    assert!(
+        response.starts_with("HTTP/1.1 200"),
+        "setup page did not load"
+    );
+    assert!(response.contains("Create your account"));
+}
+
+#[test]
+fn setup_code_ignores_surrounding_whitespace() {
+    let server = Server::start("web_setup_code_trim");
+    let page = server.request("GET", "/setup", "", "");
+    let token = csrf(&page);
+    let cookie = header(&page, "set-cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let code = format!(" {} ", server.setup_code());
+    let body = format!(
+        "csrf={token}&code={}&username=admin&password=correct-horse-battery&confirm=correct-horse-battery&base_url=http%3A%2F%2Flocalhost%3A8080&timezone=UTC&max_concurrent=2&max_log_mb=50&retention_days=30",
+        code.replace(' ', "%20")
+    );
+    let response = server.request("POST", "/setup", &cookie, &body);
+    assert!(
+        response.starts_with("HTTP/1.1 303"),
+        "surrounding whitespace should be trimmed: {}",
+        &response[..50]
+    );
+}
+
+#[test]
+fn a_rejected_setup_setting_keeps_the_entered_values_without_the_password() {
+    let server = Server::start("web_setup_rejected_setting");
+    let code = server.setup_code();
+    let page = server.request("GET", "/setup", "", "");
+    let token = csrf(&page);
+    let cookie = header(&page, "set-cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let body = format!(
+        "csrf={token}&code={code}&username=admin&password=correct-horse-battery&confirm=correct-horse-battery&base_url=http%3A%2F%2Fexample.com&timezone=UTC&max_concurrent=2&max_log_mb=50&retention_days=30"
+    );
+    let rejected = server.request("POST", "/setup", &cookie, &body);
+    assert!(
+        rejected.starts_with("HTTP/1.1 200"),
+        "invalid base URL should return the form"
+    );
+    assert!(rejected.contains("Use HTTPS, except for localhost development."));
+    let error_at = rejected.find("class=\"error\"").unwrap();
+    let account_at = rejected.find("id=\"account\"").unwrap();
+    assert!(
+        error_at < account_at,
+        "the error must be visible above the account step"
+    );
+    assert!(
+        rejected.contains(&format!("value=\"{code}\"")),
+        "setup code should be kept"
+    );
+    assert!(
+        rejected.contains("value=\"admin\""),
+        "username should be kept"
+    );
+    assert!(
+        rejected.contains("value=\"http://example.com\""),
+        "settings should be kept"
+    );
+    assert!(
+        !rejected.contains("correct-horse-battery"),
+        "passwords must not be echoed into the page"
+    );
+}
+
+#[test]
+fn setup_requires_csrf_and_creates_a_single_user_session() {
+    let server = Server::start("web_setup_session");
+    let code = server.setup_code();
+    let page = server.request("GET", "/setup", "", "");
+    let csrf = csrf(&page);
+    let cookie = header(&page, "set-cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let body = format!(
+        "csrf={csrf}&code={code}&username=admin&password=correct-horse-battery&confirm=correct-horse-battery&base_url=http%3A%2F%2Flocalhost%3A8080&timezone=UTC&max_concurrent=2&max_log_mb=50&retention_days=30"
+    );
+    let rejected = server.request("POST", "/setup", "", &body);
+    assert!(rejected.starts_with("HTTP/1.1 403"));
+    let created = server.request("POST", "/setup", &cookie, &body);
+    assert!(created.starts_with("HTTP/1.1 303"));
+    let session = header(&created, "set-cookie");
+    assert!(
+        session.contains("HttpOnly") && session.contains("SameSite=Lax"),
+        "session cookie lacks required attributes"
+    );
+    let session = session.split(';').next().unwrap();
+    let home = server.request("GET", "/", session, "");
+    assert!(home.starts_with("HTTP/1.1 200"));
+    let setup_again = server.request("GET", "/setup", "", "");
+    assert!(setup_again.starts_with("HTTP/1.1 404"));
+}
+
+#[test]
+fn setup_preserves_jobs_created_before_the_web_account() {
+    let server = Server::start("web_existing_jobs");
+    let run_dev = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_tide"))
+            .arg("dev")
+            .args(args)
+            .env("TIDE_DATA_DIR", &server.data)
+            .output()
+            .unwrap()
+    };
+    assert!(
+        run_dev(&["create-job", "personal/build", "--repo", "file:///repo.git"])
+            .status
+            .success()
+    );
+    server.complete_setup();
+    let listed = run_dev(&["list-jobs"]);
+    assert!(listed.status.success());
+    assert!(String::from_utf8_lossy(&listed.stdout).contains("build"));
+}
+
+#[test]
+fn expired_sessions_are_rejected() {
+    let server = Server::start("web_expired_session");
+    let session = server.complete_setup();
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let pool = sqlx::SqlitePool::connect(&format!(
+            "sqlite:{}",
+            server.data.join("tideci.db").display()
+        ))
+        .await
+        .unwrap();
+        sqlx::query("UPDATE sessions SET expires_at = 0")
+            .execute(&pool)
+            .await
+            .unwrap();
+    });
+    let response = server.request("GET", "/", &session, "");
+    assert_eq!(header(&response, "location"), "/login");
+}
+
+fn setup_page_with_proto(server: &Server, proto: &str) -> String {
+    server.send(&format!("GET /setup HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\nX-Forwarded-Proto: {proto}\r\nConnection: close\r\n\r\n"))
+}
+
+#[test]
+fn forwarded_proto_marks_cookies_secure_only_when_proxy_trust_is_enabled() {
+    for trusted in [false, true] {
+        let server = Server::start_with_proxy(
+            if trusted {
+                "web_proto_trusted"
+            } else {
+                "web_proto_untrusted"
+            },
+            trusted,
+        );
+        let page = setup_page_with_proto(&server, "https");
+        let cookie = header(&page, "set-cookie");
+        assert_eq!(
+            cookie.contains("; Secure"),
+            trusted,
+            "unexpected Secure flag: {cookie}"
+        );
+    }
+}
+
+#[test]
+fn trust_proxy_setting_in_tideci_toml_is_honoured() {
+    let server = Server::start_with_toml(
+        "web_toml_trust_proxy",
+        "listen = \"localhost:0\"\ntrust_proxy = true\n",
+    );
+    server.complete_setup();
+    let page = server.request("GET", "/login", "", "");
+    let token = csrf(&page);
+    let cookie = header(&page, "set-cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let body = format!("csrf={token}&username=admin&password=wrong-password");
+    let first_ip = std::net::Ipv4Addr::new(192, 0, 2, 10).to_string();
+    let second_ip = std::net::Ipv4Addr::new(192, 0, 2, 11).to_string();
+    let first = wrong_login_with_forwarded_ip(&server, &cookie, &body, &first_ip);
+    let second = wrong_login_with_forwarded_ip(&server, &cookie, &body, &second_ip);
+    assert!(
+        first.starts_with("HTTP/1.1 200"),
+        "first: {}",
+        &first[..first.find('\r').unwrap_or(20)]
+    );
+    assert!(
+        second.starts_with("HTTP/1.1 200"),
+        "second: {}",
+        &second[..second.find('\r').unwrap_or(20)]
+    );
+}
+
+#[test]
+fn invalid_settings_are_rejected_without_changing_saved_values() {
+    let server = Server::start("web_invalid_settings");
+    let session = server.complete_setup();
+    let page = server.request("GET", "/settings", &session, "");
+    let token = csrf(&page);
+    let csrf_cookie = header(&page, "set-cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let cookies = format!("{session}; {csrf_cookie}");
+    let cases = [
+        (
+            "max_concurrent=0&max_log_mb=50&timezone=UTC&base_url=http%3A%2F%2Flocalhost%3A8080",
+            "Max concurrent runs must be between 1 and 256.",
+        ),
+        (
+            "max_concurrent=2&max_log_mb=1025&timezone=UTC&base_url=http%3A%2F%2Flocalhost%3A8080",
+            "Max log size must be between 1 and 1024.",
+        ),
+        (
+            "max_concurrent=2&max_log_mb=50&timezone=Not%2FAZone&base_url=http%3A%2F%2Flocalhost%3A8080",
+            "Enter a valid IANA timezone",
+        ),
+        (
+            "max_concurrent=2&max_log_mb=50&timezone=UTC&base_url=http%3A%2F%2Fexample.com",
+            "Use HTTPS, except for localhost development.",
+        ),
+    ];
+    for (fields, expected) in cases {
+        let body = format!("csrf={token}&{fields}&retention_days=30");
+        let response = server.request("POST", "/settings", &cookies, &body);
+        assert!(
+            response.starts_with("HTTP/1.1 200") && response.contains(expected),
+            "missing error {expected}"
+        );
+    }
+    let saved = server.request("GET", "/settings", &session, "");
+    assert!(saved.contains("name=\"max_concurrent\"") && saved.contains("value=\"2\""));
+    assert!(saved.contains("name=\"max_log_mb\"") && saved.contains("value=\"50\""));
+}
+
+#[test]
+fn correct_password_with_the_wrong_username_does_not_create_a_session() {
+    let server = Server::start("web_wrong_username");
+    server.complete_setup();
+    let page = server.request("GET", "/login", "", "");
+    let token = csrf(&page);
+    let cookie = header(&page, "set-cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let body = format!("csrf={token}&username=someone-else&password=correct-horse-battery");
+    let response = server.request("POST", "/login", &cookie, &body);
+    assert!(
+        response.starts_with("HTTP/1.1 200")
+            && response.contains("Incorrect username or password.")
+    );
+    assert!(
+        !response.contains("tide_session="),
+        "wrong username must not get a session cookie"
+    );
+}
+
+#[test]
+fn throttled_login_shows_the_form_and_how_long_to_wait() {
+    let server = Server::start("web_throttle_form");
+    server.complete_setup();
+    let page = server.request("GET", "/login", "", "");
+    let token = csrf(&page);
+    let cookie = header(&page, "set-cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let body = format!("csrf={token}&username=admin&password=wrong-password");
+    assert!(
+        server
+            .request("POST", "/login", &cookie, &body)
+            .contains("Incorrect username or password.")
+    );
+    let throttled = server.request("POST", "/login", &cookie, &body);
+    assert!(throttled.starts_with("HTTP/1.1 429"));
+    let wait: u64 = header(&throttled, "retry-after").parse().unwrap();
+    assert!((1..=2).contains(&wait), "unexpected retry delay: {wait}");
+    assert!(
+        throttled.contains("Too many attempts"),
+        "the retry should explain the wait"
+    );
+    assert!(throttled.contains("action=\"/login\"") && throttled.contains(&token));
+}
+
+#[test]
+fn logout_revokes_the_session_and_login_creates_a_new_one() {
+    let server = Server::start("web_login_logout");
+    let session = server.complete_setup();
+    let home = server.request("GET", "/", &session, "");
+    let token = csrf(&home);
+    let csrf_cookie = header(&home, "set-cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let cookies = format!("{session}; {csrf_cookie}");
+    let rejected = server.request("POST", "/logout", &session, &format!("csrf={token}"));
+    assert!(rejected.starts_with("HTTP/1.1 403"));
+    let logout = server.request("POST", "/logout", &cookies, &format!("csrf={token}"));
+    assert!(logout.starts_with("HTTP/1.1 303"));
+    assert_eq!(
+        header(&server.request("GET", "/", &session, ""), "location"),
+        "/login"
+    );
+    let page = server.request("GET", "/login", "", "");
+    let token = csrf(&page);
+    let cookie = header(&page, "set-cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let body = format!("csrf={token}&username=admin&password=correct-horse-battery");
+    let login = server.request("POST", "/login", &cookie, &body);
+    assert!(login.starts_with("HTTP/1.1 303"));
+    assert!(header(&login, "set-cookie").contains("tide_session="));
+}
+
+#[test]
+fn cross_origin_posts_are_rejected_even_with_a_valid_token() {
+    let server = Server::start("web_origin");
+    let session = server.complete_setup();
+    let page = server.request("GET", "/settings", &session, "");
+    let token = csrf(&page);
+    let csrf_cookie = header(&page, "set-cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let cookies = format!("{session}; {csrf_cookie}");
+    let body = format!(
+        "csrf={token}&base_url=http%3A%2F%2Flocalhost%3A8080&timezone=UTC&max_concurrent=3&max_log_mb=10&retention_days=30"
+    );
+    let response = server.request_from(
+        "POST",
+        "/settings",
+        &cookies,
+        &body,
+        "https://attacker.example",
+    );
+    assert!(
+        response.starts_with("HTTP/1.1 403"),
+        "cross-origin request was accepted"
+    );
+}
+
+#[test]
+fn csrf_token_remains_valid_when_another_tab_loads() {
+    let server = Server::start("web_multiple_tabs");
+    let session = server.complete_setup();
+    let settings = server.request("GET", "/settings", &session, "");
+    let token = csrf(&settings);
+    let old_cookie = header(&settings, "set-cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let cookies = format!("{session}; {old_cookie}");
+    let home = server.request("GET", "/", &cookies, "");
+    let new_cookie = header(&home, "set-cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let cookies = format!("{session}; {new_cookie}");
+    let body = format!(
+        "csrf={token}&base_url=http%3A%2F%2Flocalhost%3A8080&timezone=UTC&max_concurrent=3&max_log_mb=10&retention_days=30"
+    );
+    let saved = server.request("POST", "/settings", &cookies, &body);
+    assert!(
+        saved.starts_with("HTTP/1.1 200") && saved.contains("Settings saved."),
+        "previous tab's form should still work"
+    );
+    let page = server.request("GET", "/settings", &cookies, "");
+    assert!(
+        page.contains("value=\"3\"") && page.contains("value=\"10\""),
+        "saved settings must be loaded"
+    );
+}
+
+#[test]
+fn local_ipv6_setup_uses_a_cookie_that_works_over_http() {
+    let server = Server::start("web_ipv6_cookie");
+    let host = format!("[{}]:8080", std::net::Ipv6Addr::LOCALHOST);
+    let page = server.request_with_host("GET", "/setup", "", "", &format!("http://{host}"), &host);
+    let cookie = header(&page, "set-cookie");
+    assert!(
+        !cookie.contains("; Secure"),
+        "local HTTP setup cookie must not require HTTPS"
+    );
+}
+
+#[test]
+fn wrong_setup_code_is_throttled_without_creating_an_account() {
+    let server = Server::start("web_setup_throttle");
+    let page = server.request("GET", "/setup", "", "");
+    let token = csrf(&page);
+    let cookie = header(&page, "set-cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let body = format!(
+        "csrf={token}&code=wrong&username=admin&password=correct-horse-battery&confirm=correct-horse-battery&base_url=http%3A%2F%2Flocalhost%3A8080&timezone=UTC&max_concurrent=2&max_log_mb=50&retention_days=30"
+    );
+    let invalid = server.request("POST", "/setup", &cookie, &body);
+    assert!(invalid.contains("setup code is incorrect"));
+    let throttled = server.request("POST", "/setup", &cookie, &body);
+    assert!(throttled.starts_with("HTTP/1.1 429"));
+    assert!(throttled.contains("Too many attempts") && throttled.contains("action=\"/setup\""));
+    assert!(header(&throttled, "retry-after").parse::<u64>().is_ok());
+    assert!(
+        server
+            .request("GET", "/setup", "", "")
+            .starts_with("HTTP/1.1 200")
+    );
+}
+
+fn wrong_login_with_forwarded_ip(
+    server: &Server,
+    cookie: &str,
+    body: &str,
+    forwarded: &str,
+) -> String {
+    server.send(&format!("POST /login HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\nCookie: {cookie}\r\nX-Forwarded-For: {forwarded}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()))
+}
+
+#[test]
+fn forwarded_ips_are_ignored_unless_proxy_trust_is_enabled() {
+    for trusted in [false, true] {
+        let server = Server::start_with_proxy(
+            if trusted {
+                "web_proxy_trusted"
+            } else {
+                "web_proxy_untrusted"
+            },
+            trusted,
+        );
+        server.complete_setup();
+        let page = server.request("GET", "/login", "", "");
+        let token = csrf(&page);
+        let cookie = header(&page, "set-cookie")
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let body = format!("csrf={token}&username=admin&password=wrong-password");
+        assert!(
+            wrong_login_with_forwarded_ip(&server, &cookie, &body, "192.0.2.1")
+                .starts_with("HTTP/1.1 200")
+        );
+        let second = wrong_login_with_forwarded_ip(&server, &cookie, &body, "192.0.2.2");
+        assert!(second.starts_with(if trusted {
+            "HTTP/1.1 200"
+        } else {
+            "HTTP/1.1 429"
+        }));
+        if trusted {
+            let spoof =
+                wrong_login_with_forwarded_ip(&server, &cookie, &body, "198.51.100.7, 192.0.2.2");
+            assert!(
+                spoof.starts_with("HTTP/1.1 429"),
+                "client-supplied first address must not bypass the limit"
+            );
+        }
+    }
+}
+
+#[test]
+fn concurrent_logins_from_many_ips_have_a_global_limit() {
+    let server = Server::start_with_proxy("web_global_login_limit", true);
+    server.complete_setup();
+    let page = server.request("GET", "/login", "", "");
+    let token = csrf(&page);
+    let cookie = header(&page, "set-cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let body = format!("csrf={token}&username=admin&password=definitely-not-correct");
+    let barrier = std::sync::Barrier::new(8);
+    let responses = thread::scope(|scope| {
+        let tasks: Vec<_> = (1..=8)
+            .map(|n| {
+                let (server, cookie, body, barrier) = (&server, &cookie, &body, &barrier);
+                scope.spawn(move || {
+                    let ip = std::net::Ipv4Addr::new(192, 0, 2, n).to_string();
+                    barrier.wait();
+                    wrong_login_with_forwarded_ip(server, cookie, body, &ip)
+                })
+            })
+            .collect();
+        tasks
+            .into_iter()
+            .map(|task| task.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    let attempts = responses
+        .iter()
+        .filter(|response| response.starts_with("HTTP/1.1 200"))
+        .count();
+    assert!(
+        attempts <= 4,
+        "too many password verifications started concurrently: {attempts}"
+    );
+}
+
+#[test]
+fn concurrent_wrong_logins_cannot_bypass_per_ip_throttling() {
+    let server = Server::start("web_concurrent_throttle");
+    server.complete_setup();
+    let page = server.request("GET", "/login", "", "");
+    let token = csrf(&page);
+    let cookie = header(&page, "set-cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let body = format!("csrf={token}&username=admin&password=definitely-not-correct");
+    let barrier = std::sync::Barrier::new(8);
+    let responses = thread::scope(|scope| {
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    server.request("POST", "/login", &cookie, &body)
+                })
+            })
+            .collect();
+        tasks
+            .into_iter()
+            .map(|task| task.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    let attempts = responses
+        .iter()
+        .filter(|response| response.starts_with("HTTP/1.1 200"))
+        .count();
+    assert_eq!(
+        attempts, 1,
+        "only one password verification should start for the same IP"
+    );
+    assert_eq!(
+        responses
+            .iter()
+            .filter(|response| response.starts_with("HTTP/1.1 429"))
+            .count(),
+        7
+    );
+}
+
+#[test]
+fn csrf_cookie_is_secure_when_the_configured_base_url_is_https() {
+    let server = Server::start("web_csrf_secure");
+    let session = server.complete_setup_with_url("https%3A%2F%2Ftide.example.com");
+    let page = server.request_with_host(
+        "GET",
+        "/settings",
+        &session,
+        "",
+        "https://tide.example.com",
+        "localhost:8080",
+    );
+    assert!(page.starts_with("HTTP/1.1 200"));
+    let cookie = header(&page, "set-cookie");
+    assert!(
+        cookie.contains("tide_csrf=") && cookie.contains("; Secure"),
+        "CSRF cookie must be Secure when the configured base URL is HTTPS"
+    );
+}
+
+#[test]
+fn csrf_cookie_uses_lax_same_site() {
+    let server = Server::start("web_csrf_lax");
+    let session = server.complete_setup();
+    let page = server.request("GET", "/settings", &session, "");
+    assert!(header(&page, "set-cookie").contains("SameSite=Lax"));
+}
+
+#[test]
+fn settings_page_offers_sign_out() {
+    let server = Server::start("web_settings_logout");
+    let session = server.complete_setup();
+    let settings = server.request("GET", "/settings", &session, "");
+    assert!(
+        settings.contains("action=\"/logout\""),
+        "settings must offer sign out"
+    );
+}
+
+#[test]
+fn changing_base_url_to_https_secures_the_current_session_cookie() {
+    let server = Server::start("web_secure_settings");
+    let session = server.complete_setup();
+    let page = server.request("GET", "/settings", &session, "");
+    let token = csrf(&page);
+    let csrf_cookie = header(&page, "set-cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let cookies = format!("{session}; {csrf_cookie}");
+    let body = format!(
+        "csrf={token}&base_url=https%3A%2F%2Ftide.example.com&timezone=UTC&max_concurrent=2&max_log_mb=50&retention_days=30"
+    );
+    let saved = server.request("POST", "/settings", &cookies, &body);
+    assert!(saved.contains("Settings saved."));
+    let updated = header(&saved, "set-cookie");
+    assert!(
+        updated.contains("tide_session=") && updated.contains("; Secure"),
+        "session cookie must become secure"
+    );
+}
+
+#[test]
+fn base_url_can_be_recovered_from_the_cli() {
+    let server = Server::start("web_base_url_recovery");
+    let session = server.complete_setup();
+    let command = |url: &str| {
+        Command::new(env!("CARGO_BIN_EXE_tide"))
+            .args(["set-base-url", url])
+            .env("TIDE_DATA_DIR", &server.data)
+            .output()
+            .unwrap()
+    };
+    assert!(command("https://tide.example.com").status.success());
+    assert!(!command("http://example.com").status.success());
+    let settings = server.request("GET", "/settings", &session, "");
+    assert!(settings.contains("https://tide.example.com"));
+}
+
+fn read_prompt(terminal: &mut File, prompt: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut text = Vec::new();
+    while !String::from_utf8_lossy(&text).contains(prompt) {
+        assert!(Instant::now() < deadline, "missing prompt {prompt}");
+        let mut fd = libc::pollfd {
+            fd: terminal.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: fd is valid and remains owned by terminal during this call.
+        let ready = unsafe { libc::poll(&mut fd, 1, 100) };
+        if ready > 0 {
+            let mut byte = [0];
+            terminal.read_exact(&mut byte).unwrap();
+            text.push(byte[0]);
+        }
+    }
+}
+
+fn wait_for_password_input(terminal: &File) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut term = std::mem::MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: term is a valid output buffer and terminal owns its file descriptor.
+        assert_eq!(
+            unsafe { libc::tcgetattr(terminal.as_raw_fd(), term.as_mut_ptr()) },
+            0
+        );
+        // SAFETY: tcgetattr succeeded and initialized term.
+        let term = unsafe { term.assume_init() };
+        if term.c_lflag & (libc::ECHO | libc::ICANON) == 0 {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "terminal never entered password mode"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn interactive_password_reset_revokes_existing_sessions() {
+    let server = Server::start("web_reset_sessions");
+    let session = server.complete_setup();
+    let (mut master_fd, mut slave_fd) = (-1, -1);
+    // SAFETY: both pointers are valid outputs; unused terminal options are null.
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master_fd,
+                &mut slave_fd,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        },
+        0
+    );
+    // SAFETY: openpty returned two new, uniquely owned file descriptors.
+    let mut terminal = unsafe { File::from_raw_fd(master_fd) };
+    // SAFETY: the slave descriptor is newly owned and distinct from master_fd.
+    let slave = unsafe { File::from_raw_fd(slave_fd) };
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tide"));
+    command
+        .arg("reset-password")
+        .env("TIDE_DATA_DIR", &server.data)
+        .stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(Stdio::from(slave.try_clone().unwrap()))
+        .stderr(Stdio::from(slave));
+    // SAFETY: only async-signal-safe libc calls run between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().unwrap();
+    read_prompt(&mut terminal, "New password: ");
+    wait_for_password_input(&terminal);
+    terminal.write_all(b"another-correct-password\n").unwrap();
+    read_prompt(&mut terminal, "Confirm password: ");
+    wait_for_password_input(&terminal);
+    terminal.write_all(b"another-correct-password\n").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("password reset did not exit");
+        }
+        // The child may wait for terminal output to drain before it exits.
+        let mut fd = libc::pollfd {
+            fd: terminal.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: fd refers to the open terminal throughout the call.
+        if unsafe { libc::poll(&mut fd, 1, 50) } > 0 {
+            let mut buffer = [0; 1024];
+            let _ = terminal.read(&mut buffer);
+        }
+    }
+    assert_eq!(
+        header(&server.request("GET", "/", &session, ""), "location"),
+        "/login"
+    );
+    let page = server.request("GET", "/login", "", "");
+    let token = csrf(&page);
+    let cookie = header(&page, "set-cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let login = server.request(
+        "POST",
+        "/login",
+        &cookie,
+        &format!("csrf={token}&username=admin&password=another-correct-password"),
+    );
+    assert!(login.starts_with("HTTP/1.1 303"));
+}
+
+#[test]
+fn password_reset_requires_a_terminal() {
+    let server = Server::start("web_reset_tty");
+    server.complete_setup();
+    let output = Command::new(env!("CARGO_BIN_EXE_tide"))
+        .arg("reset-password")
+        .env("TIDE_DATA_DIR", &server.data)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("terminal"));
+}
+
+// --- Jobs, folders and runs UI ---
+
+fn enc(value: &str) -> String {
+    url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+}
+
+fn git(dir: &std::path::Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@t")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@t")
+        .output()
+        .expect("failed to run git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A bare local repo whose `tide.lua` is `job`, with `file://` URL.
+fn repo(name: &str, job: &str) -> String {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = fs::remove_dir_all(&root);
+    let work = root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    fs::write(work.join("tide.lua"), job).unwrap();
+    git(&work, &["init", "-q", "-b", "main"]);
+    git(&work, &["add", "tide.lua"]);
+    git(&work, &["commit", "-q", "-m", "job"]);
+    git(&root, &["clone", "-q", "--bare", "work", "repo.git"]);
+    let bare = root.join("repo.git");
+    git(&bare, &["config", "uploadpack.allowFilter", "true"]);
+    format!("file://{}", bare.display())
+}
+
+fn authed_page(server: &Server, session: &str, path: &str) -> (String, String) {
+    let page = server.request("GET", path, session, "");
+    assert!(
+        page.starts_with("HTTP/1.1 200"),
+        "GET {path} failed: {page}"
+    );
+    let csrf_cookie = header(&page, "set-cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    (page, format!("{session}; {csrf_cookie}"))
+}
+
+fn wait_for_run_page(server: &Server, session: &str, run_id: i64, want: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let page = server.request("GET", &format!("/runs/{run_id}"), session, "");
+        if page.contains(want) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "run page never showed {want}: {page}"
+        );
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[test]
+fn creating_a_job_and_running_it_from_the_browser() {
+    let server = Server::start("web_job_flow");
+    let session = server.complete_setup();
+    let url = repo(
+        "web_job_flow_repo",
+        "return {\n  params = { who = \"world\" },\n  steps = {\n    { name = \"greet\", run = { \"sh\", \"-c\", \"echo hello {{who}}\" } },\n  },\n}\n",
+    );
+    let (page, cookies) = authed_page(&server, &session, "/jobs/new");
+    assert!(page.contains("Choose a folder") && page.contains("No folder"));
+    let token = csrf(&page);
+    let body = format!(
+        "csrf={token}&name=Greeter&folder_id=&repo_url={}&branch=main&file_path=tide.lua",
+        enc(&url)
+    );
+    let created = server.request("POST", "/jobs", &cookies, &body);
+    assert!(created.starts_with("HTTP/1.1 303"), "{created}");
+    assert!(header(&created, "location").starts_with("/jobs/"));
+
+    let overview = server.request("GET", "/", &session, "");
+    assert!(overview.contains("Greeter"), "{overview}");
+    assert!(overview.contains("href=\"/jobs/1\""), "{overview}");
+
+    let (config, cookies) = authed_page(&server, &session, "/jobs/1/config");
+    assert!(config.contains("Greeter") && config.contains("Refresh job file"));
+    let token = csrf(&config);
+    let refreshed = server.request(
+        "POST",
+        "/jobs/1/refresh",
+        &cookies,
+        &format!("csrf={token}"),
+    );
+    assert!(refreshed.starts_with("HTTP/1.1 303"), "{refreshed}");
+
+    let (run_page, cookies) = authed_page(&server, &session, "/jobs/1/run");
+    assert!(
+        run_page.contains("who") && run_page.contains("world"),
+        "{run_page}"
+    );
+    assert!(run_page.contains("Job file version"), "{run_page}");
+    let token = csrf(&run_page);
+    let started = server.request(
+        "POST",
+        "/jobs/1/run",
+        &cookies,
+        &format!("csrf={token}&param%3Awho=there&version="),
+    );
+    assert!(started.starts_with("HTTP/1.1 303"), "{started}");
+    let location = header(&started, "location");
+    let run_id: i64 = location.rsplit('/').next().unwrap().parse().unwrap();
+    wait_for_run_page(&server, &session, run_id, "Passed");
+    let page = server.request("GET", &location, &session, "");
+    assert!(page.contains("hello there"), "{page}");
+    assert!(page.contains("greet"), "{page}");
+
+    let job = server.request("GET", "/jobs/1", &session, "");
+    assert!(job.contains("Passed") && job.contains("#1"), "{job}");
+}
+
+#[test]
+fn folders_can_be_created_renamed_moved_and_deleted_when_empty() {
+    let server = Server::start("web_folders");
+    let session = server.complete_setup();
+    let (page, cookies) = authed_page(&server, &session, "/folders/new");
+    let token = csrf(&page);
+    let created = server.request(
+        "POST",
+        "/folders",
+        &cookies,
+        &format!("csrf={token}&name=Builds&parent_id="),
+    );
+    assert!(created.starts_with("HTTP/1.1 303"), "{created}");
+    let jobs = server.request("GET", "/jobs", &session, "");
+    assert!(jobs.contains("Builds/"), "{jobs}");
+
+    let (page, cookies) = authed_page(&server, &session, "/folders/1");
+    let token = csrf(&page);
+    let renamed = server.request(
+        "POST",
+        "/folders/1",
+        &cookies,
+        &format!("csrf={token}&name=Work&parent_id="),
+    );
+    assert!(renamed.starts_with("HTTP/1.1 303"), "{renamed}");
+    let jobs = server.request("GET", "/jobs", &session, "");
+    assert!(
+        jobs.contains("Work/") && !jobs.contains("Builds/"),
+        "{jobs}"
+    );
+
+    let url = repo(
+        "web_folders_repo",
+        "return { steps = { { name = \"a\", run = { \"true\" } } } }\n",
+    );
+    let (page, cookies) = authed_page(&server, &session, "/jobs/new");
+    let token = csrf(&page);
+    let body = format!(
+        "csrf={token}&name=Inside&folder_id=1&repo_url={}&branch=main&file_path=tide.lua",
+        enc(&url)
+    );
+    assert!(
+        server
+            .request("POST", "/jobs", &cookies, &body)
+            .starts_with("HTTP/1.1 303")
+    );
+    let page = server.request("GET", "/jobs/1", &session, "");
+    assert!(page.contains("Work / Inside"), "{page}");
+
+    // A non-empty folder cannot be deleted.
+    let (page, cookies) = authed_page(&server, &session, "/folders/1");
+    let token = csrf(&page);
+    let refused = server.request(
+        "POST",
+        "/folders/1/delete",
+        &cookies,
+        &format!("csrf={token}"),
+    );
+    assert!(refused.contains("must be empty"), "{refused}");
+
+    // Move the job to the top level, then the folder can go.
+    let (page, cookies) = authed_page(&server, &session, "/jobs/1/config");
+    let token = csrf(&page);
+    let body = format!(
+        "csrf={token}&name=Inside&folder_id=&repo_url={}&branch=main&file_path=tide.lua&timeout_secs=1800",
+        enc(&url)
+    );
+    let saved = server.request("POST", "/jobs/1/config", &cookies, &body);
+    assert!(saved.starts_with("HTTP/1.1 303"), "{saved}");
+    let page = server.request("GET", "/jobs/1", &session, "");
+    assert!(!page.contains("Work / Inside"), "{page}");
+
+    let (page, cookies) = authed_page(&server, &session, "/folders/1");
+    let token = csrf(&page);
+    let deleted = server.request(
+        "POST",
+        "/folders/1/delete",
+        &cookies,
+        &format!("csrf={token}"),
+    );
+    assert!(deleted.starts_with("HTTP/1.1 303"), "{deleted}");
+    let jobs = server.request("GET", "/jobs", &session, "");
+    assert!(!jobs.contains("Work/"), "{jobs}");
+}
+
+#[test]
+fn secrets_are_hidden_and_overrides_can_be_deleted() {
+    let server = Server::start("web_secrets");
+    let session = server.complete_setup();
+    let url = repo(
+        "web_secrets_repo",
+        "return { params = { api_key = \"\" }, steps = { { name = \"a\", run = { \"true\" } } } }\n",
+    );
+    let (page, cookies) = authed_page(&server, &session, "/jobs/new");
+    let token = csrf(&page);
+    let body = format!(
+        "csrf={token}&name=SecretJob&folder_id=&repo_url={}&branch=main&file_path=tide.lua",
+        enc(&url)
+    );
+    assert!(
+        server
+            .request("POST", "/jobs", &cookies, &body)
+            .starts_with("HTTP/1.1 303")
+    );
+    let (page, cookies) = authed_page(&server, &session, "/jobs/1/config");
+    let token = csrf(&page);
+    let saved = server.request(
+        "POST",
+        "/jobs/1/overrides",
+        &cookies,
+        &format!("csrf={token}&name=api_key&value=sup3r-secret&secret=1"),
+    );
+    assert!(saved.starts_with("HTTP/1.1 303"), "{saved}");
+    let page = server.request("GET", "/jobs/1/config", &session, "");
+    assert!(
+        !page.contains("sup3r-secret"),
+        "secret leaked in page: {page}"
+    );
+    assert!(
+        page.contains("api_key") && page.contains("checked"),
+        "{page}"
+    );
+
+    // A job file refresh that drops the param shows the override as unused.
+    let url2 = repo(
+        "web_secrets_repo2",
+        "return { steps = { { name = \"a\", run = { \"true\" } } } }\n",
+    );
+    let (page, cookies) = authed_page(&server, &session, "/jobs/1/config");
+    let token = csrf(&page);
+    let body = format!(
+        "csrf={token}&name=SecretJob&folder_id=&repo_url={}&branch=main&file_path=tide.lua&timeout_secs=1800",
+        enc(&url2)
+    );
+    assert!(
+        server
+            .request("POST", "/jobs/1/config", &cookies, &body)
+            .starts_with("HTTP/1.1 303")
+    );
+    let (page, cookies) = authed_page(&server, &session, "/jobs/1/config");
+    let token = csrf(&page);
+    assert!(
+        server
+            .request(
+                "POST",
+                "/jobs/1/refresh",
+                &cookies,
+                &format!("csrf={token}")
+            )
+            .starts_with("HTTP/1.1 303")
+    );
+    let page = server.request("GET", "/jobs/1/config", &session, "");
+    assert!(page.contains("Unused"), "{page}");
+
+    let (page, cookies) = authed_page(&server, &session, "/jobs/1/config");
+    let token = csrf(&page);
+    assert!(
+        server
+            .request(
+                "POST",
+                "/jobs/1/overrides/delete",
+                &cookies,
+                &format!("csrf={token}&name=api_key"),
+            )
+            .starts_with("HTTP/1.1 303")
+    );
+    let page = server.request("GET", "/jobs/1/config", &session, "");
+    assert!(!page.contains("api_key"), "{page}");
+}
+
+#[test]
+fn deleting_a_job_shows_its_run_count_and_removes_it() {
+    let server = Server::start("web_delete_job");
+    let session = server.complete_setup();
+    let url = repo(
+        "web_delete_job_repo",
+        "return { steps = { { name = \"a\", run = { \"true\" } } } }\n",
+    );
+    let (page, cookies) = authed_page(&server, &session, "/jobs/new");
+    let token = csrf(&page);
+    let body = format!(
+        "csrf={token}&name=Gone&folder_id=&repo_url={}&branch=main&file_path=tide.lua",
+        enc(&url)
+    );
+    assert!(
+        server
+            .request("POST", "/jobs", &cookies, &body)
+            .starts_with("HTTP/1.1 303")
+    );
+    let (page, cookies) = authed_page(&server, &session, "/jobs/1/config");
+    assert!(page.contains("its 0 recorded run(s)"), "{page}");
+    let token = csrf(&page);
+    let deleted = server.request("POST", "/jobs/1/delete", &cookies, &format!("csrf={token}"));
+    assert!(deleted.starts_with("HTTP/1.1 303"), "{deleted}");
+    let jobs = server.request("GET", "/jobs", &session, "");
+    assert!(!jobs.contains("Gone"), "{jobs}");
+    assert!(!server.data.join("jobs").join("1").exists());
+}
+
+#[test]
+fn running_page_lists_active_and_queued_runs_and_cancels() {
+    let server = Server::start("web_running");
+    let session = server.complete_setup();
+    let url = repo(
+        "web_running_repo",
+        "return { steps = { { name = \"wait\", run = { \"sh\", \"-c\", \"sleep 30\" } } } }\n",
+    );
+    let (page, cookies) = authed_page(&server, &session, "/jobs/new");
+    let token = csrf(&page);
+    let body = format!(
+        "csrf={token}&name=Sleeper&folder_id=&repo_url={}&branch=main&file_path=tide.lua",
+        enc(&url)
+    );
+    assert!(
+        server
+            .request("POST", "/jobs", &cookies, &body)
+            .starts_with("HTTP/1.1 303")
+    );
+    let (page, cookies) = authed_page(&server, &session, "/jobs/1/run");
+    let token = csrf(&page);
+    let started = server.request(
+        "POST",
+        "/jobs/1/run",
+        &cookies,
+        &format!("csrf={token}&version="),
+    );
+    assert!(started.starts_with("HTTP/1.1 303"), "{started}");
+    let run_id: i64 = header(&started, "location")
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let page = server.request("GET", "/running", &session, "");
+        if page.contains("Sleeper") && page.contains("sleep") || page.contains("Step: wait") {
+            assert!(page.contains("Cancel"), "{page}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "run never showed on Running: {page}"
+        );
+        thread::sleep(Duration::from_millis(200));
+    }
+    let (page, cookies) = authed_page(&server, &session, "/running");
+    let token = csrf(&page);
+    let cancelled = server.request(
+        "POST",
+        &format!("/runs/{run_id}/cancel"),
+        &cookies,
+        &format!("csrf={token}&next=/running"),
+    );
+    assert!(cancelled.starts_with("HTTP/1.1 303"), "{cancelled}");
+    wait_for_run_page(&server, &session, run_id, "Cancelled");
+}

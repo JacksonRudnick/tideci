@@ -136,17 +136,21 @@ const KILL_WAIT: Duration = Duration::from_secs(5);
 /// Stops the runs still going: each gets a cancel, so its `always` runs. After the grace period
 /// their jobs are killed, and any run that still has not ended is marked interrupted.
 async fn stop_running(pool: &SqlitePool, cancels: &HashMap<i64, Arc<Cancel>>) {
-    for cancel in cancels.values().filter(|cancel| !cancel.requested()) {
-        cancel.request();
+    let deadline = Instant::now() + SHUTDOWN_GRACE;
+    for cancel in cancels.values() {
+        cancel.set_shutdown_deadline(deadline);
+        if !cancel.requested() {
+            cancel.request();
+        }
     }
-    if wait_until_idle(pool, SHUTDOWN_GRACE).await {
+    if wait_until_idle(pool, deadline).await {
         return;
     }
     // A second request kills the jobs that are still running.
     for cancel in cancels.values() {
         cancel.request();
     }
-    if !wait_until_idle(pool, KILL_WAIT).await {
+    if !wait_until_idle(pool, Instant::now() + KILL_WAIT).await {
         let note = "the daemon stopped before this run finished";
         if let Err(e) = runs::interrupt_running(pool, note).await {
             eprintln!("cannot mark interrupted runs: {e}");
@@ -154,15 +158,14 @@ async fn stop_running(pool: &SqlitePool, cancels: &HashMap<i64, Arc<Cancel>>) {
     }
 }
 
-/// Waits until no run is running, for at most `within`. Returns whether none was.
-async fn wait_until_idle(pool: &SqlitePool, within: Duration) -> bool {
-    let deadline = Instant::now() + within;
+/// Waits until no run is running or the deadline passes. Returns whether none was running.
+async fn wait_until_idle(pool: &SqlitePool, deadline: Instant) -> bool {
     loop {
-        if matches!(runs::running(pool).await, Ok(running) if running.is_empty()) {
-            return true;
-        }
         if Instant::now() >= deadline {
             return false;
+        }
+        if matches!(runs::running(pool).await, Ok(running) if running.is_empty()) {
+            return true;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }

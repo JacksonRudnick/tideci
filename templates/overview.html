@@ -1,0 +1,35 @@
+{% extends "app.html" %}
+{% block title %}Overview · tideci{% endblock %}
+{% block crumb %}Overview{% endblock %}
+{% block actions %}<a class="btn btn-primary" href="/jobs/new">New job</a>{% endblock %}
+{% block main %}
+<div class="heading">
+  <div><h1>Your jobs</h1><p>Find a job or see what’s running.</p></div>
+  <div class="search"><label class="secondary" for="overview-search">Search jobs</label><input id="overview-search" data-tree-search="overview-tree" placeholder="Job or folder name" autocomplete="off"></div>
+</div>
+<div class="overview">
+  <section>
+    <div class="section-head"><h2>Jobs &amp; folders</h2><span>{{ job_count }}</span></div>
+    <div id="overview-tree">{{ tree|safe }}</div>
+  </section>
+  <section>
+    <div class="section-head"><h2>Running now</h2><span>{{ active_count }} active</span></div>
+    {% if active.is_empty() %}
+    <div class="panel empty"><p>Nothing is running.</p></div>
+    {% else %}
+    <div class="panel">
+      {% for run in active %}
+      <div class="run-card">
+        <div class="run-card-head">
+          <div><strong><a href="/jobs/{{ run.job_id }}">{{ run.job_name }}</a> <span class="minor">#{{ run.number }}</span></strong><span class="secondary">{{ run.job_path }}</span></div>
+          <span class="badge {{ run.status_class }}">{{ run.status_label }}</span>
+        </div>
+        <p class="secondary run-meta">{{ run.step }} · <span data-since="{{ run.since }}">{{ run.elapsed }}</span> elapsed</p>
+        <div class="btn-row"><a class="btn" href="/runs/{{ run.run_id }}">View run</a></div>
+      </div>
+      {% endfor %}
+    </div>
+    {% endif %}
+  </section>
+</div>
+{% endblock %}

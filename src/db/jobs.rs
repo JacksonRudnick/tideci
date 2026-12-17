@@ -28,9 +28,13 @@ pub struct JobRow {
     pub repo_url: String,
     pub branch: String,
     pub file_path: String,
+    pub schedule: Option<String>,
     pub timeout_secs: i64,
+    pub catch_up: bool,
+    pub notify_on_failure: bool,
     pub pinned_commit: Option<String>,
     pub queue_cap: Option<i64>,
+    pub last_config_error: Option<String>,
 }
 
 /// Creates the job at `path` (like `sites/blog/game`), making any folders on the way that do not
@@ -88,6 +92,50 @@ pub async fn create_job(pool: &SqlitePool, path: &str, job: &NewJob) -> Result<i
     Ok(id)
 }
 
+/// Creates a job directly in `folder_id`, refusing a name already used there by a folder or job.
+pub async fn create_job_in_folder(
+    pool: &SqlitePool,
+    folder_id: Option<i64>,
+    name: &str,
+    job: &NewJob,
+) -> Result<i64> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Enter a job name.".into());
+    }
+    let mut tx = pool.begin().await?;
+    if let Some(folder) = folder_id {
+        sqlx::query!("SELECT id FROM folders WHERE id = ?", folder)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or("That folder no longer exists.")?;
+    }
+    if find_folder(&mut tx, folder_id, name).await?.is_some() {
+        return Err(format!("a folder named `{name}` already exists there").into());
+    }
+    if find_job(&mut tx, folder_id, name).await?.is_some() {
+        return Err(format!("a job named `{name}` already exists there").into());
+    }
+    let id = sqlx::query_scalar!(
+        "INSERT INTO jobs (folder_id, name, repo_url, branch, file_path, timeout_secs,
+            pinned_commit, queue_cap, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+        folder_id,
+        name,
+        job.repo_url,
+        job.branch,
+        job.file_path,
+        job.timeout_secs,
+        job.pinned_commit,
+        job.queue_cap,
+        now()
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
 async fn find_folder(
     conn: &mut SqliteConnection,
     parent: Option<i64>,
@@ -128,15 +176,320 @@ pub async fn folders(pool: &SqlitePool) -> Result<Vec<FolderRow>> {
     Ok(rows)
 }
 
+pub async fn folder(pool: &SqlitePool, id: i64) -> Result<Option<FolderRow>> {
+    let row = sqlx::query_as!(
+        FolderRow,
+        "SELECT id, parent_id, name FROM folders WHERE id = ?",
+        id
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
 pub async fn jobs(pool: &SqlitePool) -> Result<Vec<JobRow>> {
     let rows = sqlx::query_as!(
         JobRow,
-        "SELECT id, folder_id, name, repo_url, branch, file_path, timeout_secs, pinned_commit, queue_cap
+        "SELECT id, folder_id, name, repo_url, branch, file_path, schedule, timeout_secs,
+            catch_up AS \"catch_up: bool\", notify_on_failure AS \"notify_on_failure: bool\",
+            pinned_commit, queue_cap, last_config_error
          FROM jobs ORDER BY id"
     )
     .fetch_all(pool)
     .await?;
     Ok(rows)
+}
+
+pub async fn job(pool: &SqlitePool, id: i64) -> Result<Option<JobRow>> {
+    let row = sqlx::query_as!(
+        JobRow,
+        "SELECT id, folder_id, name, repo_url, branch, file_path, schedule, timeout_secs,
+            catch_up AS \"catch_up: bool\", notify_on_failure AS \"notify_on_failure: bool\",
+            pinned_commit, queue_cap, last_config_error
+         FROM jobs WHERE id = ?",
+        id
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+/// The UI path of a folder, like `sites/blog`, and the names of all its ancestors.
+pub fn folder_path(folders: &[FolderRow], id: i64) -> String {
+    let mut parts = Vec::new();
+    let mut current = Some(id);
+    while let Some(id) = current {
+        let Some(folder) = folders.iter().find(|f| f.id == id) else {
+            break;
+        };
+        parts.push(folder.name.clone());
+        current = folder.parent_id;
+    }
+    parts.reverse();
+    parts.join(" / ")
+}
+
+pub async fn create_folder(pool: &SqlitePool, parent_id: Option<i64>, name: &str) -> Result<i64> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Enter a folder name.".into());
+    }
+    if name.contains('/') {
+        return Err("A folder name cannot contain `/`.".into());
+    }
+    let mut tx = pool.begin().await?;
+    if let Some(parent) = parent_id {
+        sqlx::query!("SELECT id FROM folders WHERE id = ?", parent)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or("That parent folder no longer exists.")?;
+    }
+    check_sibling_name(&mut tx, parent_id, name, None).await?;
+    let id = sqlx::query_scalar!(
+        "INSERT INTO folders (parent_id, name) VALUES (?, ?) RETURNING id",
+        parent_id,
+        name
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+pub async fn update_folder(
+    pool: &SqlitePool,
+    id: i64,
+    parent_id: Option<i64>,
+    name: &str,
+) -> Result<()> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Enter a folder name.".into());
+    }
+    if name.contains('/') {
+        return Err("A folder name cannot contain `/`.".into());
+    }
+    let folders = folders(pool).await?;
+    if !folders.iter().any(|f| f.id == id) {
+        return Err("That folder no longer exists.".into());
+    }
+    if let Some(parent) = parent_id {
+        if parent == id || is_descendant(&folders, parent, id) {
+            return Err("A folder cannot be moved into itself or its own subfolder.".into());
+        }
+        if !folders.iter().any(|f| f.id == parent) {
+            return Err("That parent folder no longer exists.".into());
+        }
+    }
+    let mut tx = pool.begin().await?;
+    check_sibling_name(&mut tx, parent_id, name, Some(id)).await?;
+    sqlx::query!(
+        "UPDATE folders SET parent_id = ?, name = ? WHERE id = ?",
+        parent_id,
+        name,
+        id
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+fn is_descendant(folders: &[FolderRow], candidate: i64, of: i64) -> bool {
+    let mut current = Some(candidate);
+    while let Some(id) = current {
+        if id == of {
+            return true;
+        }
+        current = folders
+            .iter()
+            .find(|f| f.id == id)
+            .and_then(|f| f.parent_id);
+    }
+    false
+}
+
+async fn check_sibling_name(
+    conn: &mut SqliteConnection,
+    parent: Option<i64>,
+    name: &str,
+    except_folder: Option<i64>,
+) -> Result<()> {
+    let folder = sqlx::query_scalar!(
+        "SELECT id AS \"id!\" FROM folders
+         WHERE COALESCE(parent_id, 0) = COALESCE(?, 0) AND name = ?",
+        parent,
+        name
+    )
+    .fetch_optional(&mut *conn)
+    .await?;
+    if folder.is_some_and(|id| Some(id) != except_folder) {
+        return Err(format!("a folder named `{name}` already exists there").into());
+    }
+    if find_job(conn, parent, name).await?.is_some() {
+        return Err(format!("a job named `{name}` already exists there").into());
+    }
+    Ok(())
+}
+
+/// Deletes a folder only when it has no jobs or subfolders.
+pub async fn delete_folder(pool: &SqlitePool, id: i64) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let children: i64 = sqlx::query_scalar!(
+        "SELECT (SELECT COUNT(*) FROM folders WHERE parent_id = ?) +
+                (SELECT COUNT(*) FROM jobs WHERE folder_id = ?) AS \"n!\"",
+        id,
+        id
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if children > 0 {
+        return Err("A folder must be empty before it can be deleted.".into());
+    }
+    let deleted = sqlx::query!("DELETE FROM folders WHERE id = ?", id)
+        .execute(&mut *tx)
+        .await?;
+    if deleted.rows_affected() == 0 {
+        return Err("That folder no longer exists.".into());
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+pub struct JobOptions<'a> {
+    pub schedule: Option<&'a str>,
+    pub catch_up: bool,
+    pub notify_on_failure: bool,
+}
+
+/// Updates a job's name, folder and settings. Refuses a sibling folder or job with the same name.
+pub async fn update_job(
+    pool: &SqlitePool,
+    id: i64,
+    folder_id: Option<i64>,
+    name: &str,
+    job: &NewJob,
+    options: &JobOptions<'_>,
+) -> Result<()> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Enter a job name.".into());
+    }
+    let mut tx = pool.begin().await?;
+    sqlx::query!("UPDATE jobs SET name = name WHERE id = ?", id)
+        .execute(&mut *tx)
+        .await?;
+    if let Some(folder) = folder_id {
+        sqlx::query!("SELECT id FROM folders WHERE id = ?", folder)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or("That folder no longer exists.")?;
+    }
+    let folder_taken = sqlx::query_scalar!(
+        "SELECT id AS \"id!\" FROM folders
+         WHERE COALESCE(parent_id, 0) = COALESCE(?, 0) AND name = ?",
+        folder_id,
+        name
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    if folder_taken.is_some() {
+        return Err(format!("a folder named `{name}` already exists there").into());
+    }
+    let job_taken = sqlx::query_scalar!(
+        "SELECT id AS \"id!\" FROM jobs
+         WHERE COALESCE(folder_id, 0) = COALESCE(?, 0) AND name = ? AND id != ?",
+        folder_id,
+        name,
+        id
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    if job_taken.is_some() {
+        return Err(format!("a job named `{name}` already exists there").into());
+    }
+    sqlx::query!(
+        "UPDATE jobs SET folder_id = ?, name = ?, repo_url = ?, branch = ?, file_path = ?,
+            schedule = ?, timeout_secs = ?, catch_up = ?, notify_on_failure = ?,
+            pinned_commit = ?, queue_cap = ?
+         WHERE id = ?",
+        folder_id,
+        name,
+        job.repo_url,
+        job.branch,
+        job.file_path,
+        options.schedule,
+        job.timeout_secs,
+        options.catch_up,
+        options.notify_on_failure,
+        job.pinned_commit,
+        job.queue_cap,
+        id
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Deletes a job, its runs and its settings. Refuses while a run is going, and leaves the caller
+/// to remove `jobs/<id>/` after the database commit.
+pub async fn delete_job(pool: &SqlitePool, id: i64) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    // Take the write lock first, so the dispatcher cannot start a queued run of this job midway.
+    sqlx::query!("UPDATE jobs SET name = name WHERE id = ?", id)
+        .execute(&mut *tx)
+        .await?;
+    let running: i64 = sqlx::query_scalar!(
+        "SELECT COUNT(*) AS \"n!\" FROM runs WHERE job_id = ? AND status = 'running'",
+        id
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if running > 0 {
+        return Err("Stop the running job before deleting it.".into());
+    }
+    sqlx::query!(
+        "DELETE FROM run_steps WHERE run_id IN (SELECT id FROM runs WHERE job_id = ?)",
+        id
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query!(
+        "DELETE FROM run_params WHERE run_id IN (SELECT id FROM runs WHERE job_id = ?)",
+        id
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query!("DELETE FROM runs WHERE job_id = ?", id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query!("UPDATE jobs SET current_version_id = NULL WHERE id = ?", id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query!("DELETE FROM job_commits WHERE job_id = ?", id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query!("DELETE FROM job_file_versions WHERE job_id = ?", id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query!("DELETE FROM job_params WHERE job_id = ?", id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query!("DELETE FROM job_param_overrides WHERE job_id = ?", id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query!("DELETE FROM job_env WHERE job_id = ?", id)
+        .execute(&mut *tx)
+        .await?;
+    let deleted = sqlx::query!("DELETE FROM jobs WHERE id = ?", id)
+        .execute(&mut *tx)
+        .await?;
+    if deleted.rows_affected() == 0 {
+        return Err("That job no longer exists.".into());
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Every job with its UI path, like `sites/blog/game`.
@@ -311,6 +664,24 @@ pub async fn versions(pool: &SqlitePool, job_id: i64) -> Result<Vec<VersionRow>>
 }
 
 #[derive(Debug)]
+pub struct ParamDef {
+    pub name: String,
+    pub default_value: Option<String>,
+}
+
+/// The last good params of a job file, used by the job and Run job pages.
+pub async fn param_defs(pool: &SqlitePool, job_id: i64) -> Result<Vec<ParamDef>> {
+    let rows = sqlx::query_as!(
+        ParamDef,
+        "SELECT name, default_value FROM job_params WHERE job_id = ? ORDER BY name",
+        job_id
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+#[derive(Debug)]
 pub struct EnvRow {
     pub key: String,
     pub value: String,
@@ -375,4 +746,26 @@ pub async fn overrides(pool: &SqlitePool, job_id: i64) -> Result<Vec<OverrideRow
     .fetch_all(pool)
     .await?;
     Ok(rows)
+}
+
+pub async fn remove_env(pool: &SqlitePool, job_id: i64, key: &str) -> Result<()> {
+    sqlx::query!(
+        "DELETE FROM job_env WHERE job_id = ? AND key = ?",
+        job_id,
+        key
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn remove_override(pool: &SqlitePool, job_id: i64, name: &str) -> Result<()> {
+    sqlx::query!(
+        "DELETE FROM job_param_overrides WHERE job_id = ? AND name = ?",
+        job_id,
+        name
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
 }

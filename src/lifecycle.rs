@@ -11,6 +11,7 @@ use tokio::runtime::Handle;
 
 use crate::db::jobs::{self, JobRow};
 use crate::db::runs;
+use crate::db::settings;
 use crate::git::{self, Fetched};
 use crate::loader::{self, JobFile};
 use crate::log::RunLog;
@@ -41,17 +42,28 @@ pub struct Context {
 /// steps is written to the log and to the run row.
 pub fn execute(ctx: &Context, run: &Claimed, cancel: Arc<Cancel>) {
     let job_dir = ctx.data_dir.join("jobs").join(run.job_id.to_string());
-    let (outcome, error) = match open_log(&job_dir, run.number) {
-        Ok(file) => {
-            let mut log = RunLog::new(Box::new(file), &[]);
-            let (outcome, error) = run_job(ctx, &job_dir, run, cancel, &mut log);
-            log.status(&outcome);
-            (outcome, error)
-        }
-        Err(e) => (
-            Outcome::Failed,
-            Some(format!("cannot create the run log: {e}")),
-        ),
+    let log_limit = match ctx
+        .handle
+        .block_on(settings::get_i64(&ctx.pool, "max_log_mb", 50))
+    {
+        Ok(mb) if (1..=1024).contains(&mb) => Ok(mb as usize * 1024 * 1024),
+        Ok(_) => Err("max_log_mb must be between 1 and 1024".into()),
+        Err(e) => Err(format!("cannot read max_log_mb: {e}")),
+    };
+    let (outcome, error) = match log_limit {
+        Ok(limit) => match open_log(&job_dir, run.number) {
+            Ok(file) => {
+                let mut log = RunLog::with_limit(Box::new(file), &[], limit);
+                let (outcome, error) = run_job(ctx, &job_dir, run, cancel, &mut log);
+                log.status(&outcome);
+                (outcome, error)
+            }
+            Err(e) => (
+                Outcome::Failed,
+                Some(format!("cannot create the run log: {e}")),
+            ),
+        },
+        Err(e) => (Outcome::Failed, Some(e)),
     };
     let finished = ctx.handle.block_on(runs::finish(
         &ctx.pool,
@@ -141,7 +153,7 @@ fn run_job(
             Ok(version) => (fetched, version),
             Err(e) => return abort(log, Outcome::Failed, e.to_string()),
         },
-        Err(_) if cancel.forced() => return daemon_stopped(),
+        Err(_) if cancel.forced() || cancel.shutdown_expired() => return daemon_stopped(),
         Err(e) => {
             // Fall back to the saved copy. The warning goes at the top of the log and on the run.
             let saved = match handle.block_on(jobs::saved_version(pool, job.id, wanted.as_deref()))
@@ -254,7 +266,11 @@ fn run_job(
         on_step: record_steps(pool.clone(), handle.clone(), run.run_id),
     };
     let outcome = supervisor::run(config, log);
-    if outcome == Outcome::Cancelled && cancel.forced() {
+    outcome_after_shutdown(outcome, &cancel)
+}
+
+fn outcome_after_shutdown(outcome: Outcome, cancel: &Cancel) -> (Outcome, Option<String>) {
+    if outcome == Outcome::Cancelled && (cancel.forced() || cancel.shutdown_expired()) {
         return daemon_stopped();
     }
     (outcome, None)
@@ -265,6 +281,84 @@ fn daemon_stopped() -> (Outcome, Option<String>) {
         Outcome::Interrupted,
         Some("the daemon stopped before this run finished".into()),
     )
+}
+
+/// Fetches and validates a job file without running it, updating the saved version, params and
+/// config error the job page shows.
+///
+/// # Errors
+/// Returns a message when the fetch or the job file fails validation.
+pub fn refresh(ctx: &Context, job_id: i64) -> Result<(), String> {
+    let job = ctx
+        .handle
+        .block_on(jobs::job(&ctx.pool, job_id))
+        .map_err(|e| e.to_string())?
+        .ok_or("the job no longer exists")?;
+    let job_dir = ctx.data_dir.join("jobs").join(job.id.to_string());
+    fs::create_dir_all(&job_dir).map_err(|e| format!("cannot create the job folder: {e}"))?;
+    let ssh = ssh::git_ssh_command(&ctx.data_dir);
+    let source = git::Source {
+        repo: &job.repo_url,
+        branch: &job.branch,
+        file_path: &job.file_path,
+        commit: job.pinned_commit.as_deref(),
+    };
+    let cancel = Cancel::default();
+    let fetched = match git::fetch(
+        &job_dir,
+        source,
+        &ssh,
+        Instant::now() + Duration::from_secs(60),
+        &cancel,
+    ) {
+        Ok(fetched) => fetched,
+        Err(e) => {
+            let error = format!("fetch failed: {e}");
+            let _ = ctx
+                .handle
+                .block_on(jobs::set_config_error(&ctx.pool, job.id, Some(&error)));
+            return Err(error);
+        }
+    };
+    ctx.handle
+        .block_on(jobs::record_version(
+            &ctx.pool,
+            job.id,
+            &fetched.commit,
+            &fetched.hash,
+            &fetched.content,
+            job.pinned_commit.is_none(),
+        ))
+        .map_err(|e| e.to_string())?;
+    fs::write(job_dir.join("job.lua"), &fetched.content)
+        .map_err(|e| format!("cannot write job.lua: {e}"))?;
+    let file = JobFile {
+        path: job.file_path.clone(),
+        source: fetched.content,
+    };
+    match loader::load(&file) {
+        Ok(loaded) => {
+            let defaults: Vec<(String, Option<String>)> = loaded
+                .params
+                .iter()
+                .map(|(name, default)| (name.clone(), default.clone()))
+                .collect();
+            ctx.handle
+                .block_on(jobs::save_params(&ctx.pool, job.id, &defaults))
+                .map_err(|e| e.to_string())?;
+            ctx.handle
+                .block_on(jobs::set_config_error(&ctx.pool, job.id, None))
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        Err(errors) => {
+            let text = errors.join("\n");
+            let _ = ctx
+                .handle
+                .block_on(jobs::set_config_error(&ctx.pool, job.id, Some(&text)));
+            Err(text)
+        }
+    }
 }
 
 /// Logs the error and returns it with the outcome.
@@ -308,4 +402,26 @@ fn record_steps(pool: SqlitePool, handle: Handle, run_id: i64) -> Box<dyn FnMut(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finished_runs_keep_their_real_status_after_the_shutdown_deadline() {
+        for outcome in [Outcome::Passed, Outcome::Failed] {
+            let cancel = Cancel::default();
+            cancel.request();
+            cancel.request();
+            assert_eq!(outcome_after_shutdown(outcome, &cancel), (outcome, None));
+        }
+        let cancel = Cancel::default();
+        cancel.set_shutdown_deadline(Instant::now() - Duration::from_secs(1));
+        cancel.request();
+        assert_eq!(
+            outcome_after_shutdown(Outcome::Cancelled, &cancel),
+            daemon_stopped()
+        );
+    }
 }

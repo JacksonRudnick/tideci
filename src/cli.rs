@@ -14,6 +14,7 @@ use crate::loader::{self, JobFile};
 use crate::log::RunLog;
 use crate::params::merge_params;
 use crate::protocol::{CommandEnv, JobStart, Outcome, RunContext};
+use crate::recovery;
 use crate::runner;
 use crate::server;
 use crate::ssh;
@@ -111,6 +112,10 @@ enum Command {
     },
     /// Start the server
     Serve,
+    /// Reset the password and revoke every session
+    ResetPassword,
+    /// Correct the base URL without signing in
+    SetBaseUrl { url: String },
     /// Print tideci's SSH public key, to add to GitHub
     PublicKey,
     /// Operator commands that work on the database directly
@@ -194,6 +199,14 @@ pub fn run() {
         }
         Command::Serve => {
             server::run().unwrap_or_else(|e| fail(1, format!("tide serve: {e}")));
+        }
+        Command::ResetPassword => {
+            recovery::reset_password()
+                .unwrap_or_else(|e| fail(1, format!("cannot reset password: {e}")));
+        }
+        Command::SetBaseUrl { url } => {
+            recovery::set_base_url(&url)
+                .unwrap_or_else(|e| fail(1, format!("cannot set base URL: {e}")));
         }
         Command::PublicKey => {
             let key = config::create_layout(&config::data_dir())

@@ -2,3 +2,7 @@
 *.db
 *.db-shm
 *.db-wal
+.impeccable/
+.playwright-cli/
+PRODUCT.md
+.sqlx

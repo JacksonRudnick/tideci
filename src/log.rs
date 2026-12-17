@@ -14,6 +14,7 @@ pub struct RunLog {
     out: Box<dyn Write + Send>,
     lines: usize,
     bytes: usize,
+    cap: usize,
     truncated: bool,
     secrets: Vec<String>,
 }
@@ -32,10 +33,15 @@ impl RunLog {
     }
 
     pub fn new(out: Box<dyn Write + Send>, secrets: &[String]) -> Self {
+        Self::with_limit(out, secrets, LOG_CAP)
+    }
+
+    pub fn with_limit(out: Box<dyn Write + Send>, secrets: &[String], cap: usize) -> Self {
         RunLog {
             out,
             lines: 0,
             bytes: 0,
+            cap,
             truncated: false,
             secrets: secrets.to_vec(),
         }
@@ -47,7 +53,7 @@ impl RunLog {
             return;
         }
         let line = self.format(text);
-        if self.bytes + line.len() + 1 > LOG_CAP {
+        if self.bytes + line.len() + 1 > self.cap {
             self.truncated = true;
             let marker = self.format("log truncated: the run log reached its size cap");
             self.write(&marker);

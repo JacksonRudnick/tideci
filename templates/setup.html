@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}Set up tideci{% endblock %}
+{% block content %}
+<main class="auth">
+  <aside class="auth-aside"><strong class="brand">tideci</strong><h1>Make this space yours.</h1><p>Set up your account, then choose how this server runs your jobs.</p></aside>
+  <div class="auth-main"><form class="auth-form" method="post" action="/setup">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    {% if !error.is_empty() %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+    <section id="account"><p class="step">Step 1 of 2 · Account</p><h2>Create your account</h2><p class="intro">You’ll need the one-time setup code from your tideci server logs.</p>
+      <label>Setup code<input name="code" value="{{ code }}" required autocomplete="off"></label>
+      <label>Username<input name="username" value="{{ username }}" required maxlength="128" autocomplete="username"></label>
+      <label>Password<input name="password" type="password" required minlength="12" maxlength="1024" autocomplete="new-password"><span class="hint">At least 12 characters.</span></label>
+      <label>Confirm password<input name="confirm" type="password" required minlength="12" maxlength="1024" autocomplete="new-password"></label>
+      <button type="button" id="next">Continue</button>
+    </section>
+    <section id="server" hidden><p class="step">Step 2 of 2 · Server</p><h2>Server settings</h2><p class="intro">These settings apply to all your jobs.</p>
+      <label>Base URL<input name="base_url" type="url" value="{{ settings.base_url }}" required placeholder="https://tide.example.com"><span class="hint">The address you use to access tideci.</span></label>
+      <div class="fields"><label>Max concurrent runs<input name="max_concurrent" type="number" min="1" max="256" value="{{ settings.max_concurrent }}" required></label><label>Max log size (MiB)<input name="max_log_mb" type="number" min="1" max="1024" value="{{ settings.max_log_mb }}" required></label>
+      <label>Timezone<input name="timezone" value="{{ settings.timezone }}" required><span class="hint">Used when scheduling is available.</span></label><label>Log retention (days)<input name="retention_days" type="number" min="1" max="36500" value="{{ settings.retention_days }}" required><span class="hint">Retention cleanup is not available yet.</span></label></div>
+      <div class="actions"><button type="button" class="secondary" id="back">Back</button><button type="submit">Finish setup</button></div>
+    </section>
+  </form></div>
+</main>
+<script src="/setup.js" defer></script>
+{% endblock %}

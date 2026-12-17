@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="app">
+<aside class="sidebar">
+<a class="brand" href="/">tideci</a>
+<nav aria-label="Main">
+<a href="/"{% if section == "overview" %} class="active" aria-current="page"{% endif %}>Overview</a>
+<a href="/running"{% if section == "running" %} class="active" aria-current="page"{% endif %}>Running</a>
+<a href="/jobs"{% if section == "jobs" %} class="active" aria-current="page"{% endif %}>Jobs</a>
+<a href="/settings"{% if section == "settings" %} class="active" aria-current="page"{% endif %}>Settings</a>
+</nav>
+</aside>
+<main class="workspace">
+<header class="workspace-head">
+<span class="crumb">{% block crumb %}{% endblock %}</span>
+<div class="head-actions">{% block actions %}{% endblock %}
+<form method="post" action="/logout"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="secondary btn-small">Sign out</button></form>
+</div>
+</header>
+{% block main %}{% endblock %}
+</main>
+</div>
+{% endblock %}
+{% block scripts %}<script src="/app.js" defer></script>{% endblock %}

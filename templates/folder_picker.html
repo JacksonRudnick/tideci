@@ -1,0 +1,15 @@
+<dialog id="folder-picker" class="dialog" aria-labelledby="folder-picker-title">
+  <div class="dialog-body">
+    <h2 id="folder-picker-title">Choose a folder</h2>
+    <p class="hint">Select where this job belongs in tideci.</p>
+    <label class="field">Find a folder
+      <input type="search" data-picker-search placeholder="Search folders" autocomplete="off">
+    </label>
+    <div class="picker-tree tree" data-picker-tree>{{ folder_picker|safe }}</div>
+    <p class="picker-selection">Selected: <strong data-picker-selection>{{ folder_display }}</strong></p>
+    <div class="btn-row">
+      <button type="button" class="btn btn-primary" data-picker-confirm>Choose folder</button>
+      <button type="button" class="btn" data-close-dialog>Cancel</button>
+    </div>
+  </div>
+</dialog>

@@ -1,0 +1,32 @@
+{% extends "app.html" %}
+{% block title %}{{ name }} · tideci{% endblock %}
+{% block crumb %}<a href="/jobs">Jobs</a> / {{ path }}{% endblock %}
+{% block actions %}<a class="btn btn-primary" href="/jobs/{{ id }}/run">Run job</a>{% endblock %}
+{% block main %}
+<div class="heading">
+  <div><h1>{{ name }}</h1><p>{{ path }} · {{ file }}</p></div>
+  <span class="badge {{ status_class }}">{{ status_label }}</span>
+</div>
+<nav class="tabs" aria-label="Job tabs"><a href="/jobs/{{ id }}" aria-current="page">Runs</a><a href="/jobs/{{ id }}/config">Configuration</a></nav>
+<div class="detail-grid">
+  <section>
+    <div class="section-head"><h2>Recent runs</h2><span>{{ run_count }}</span></div>
+    {% if runs.is_empty() %}
+    <div class="panel empty"><p>No runs yet. Use Run job to start the first one.</p></div>
+    {% else %}
+    <div class="panel table-wrap"><table>
+      <thead><tr><th>Run</th><th>Status</th><th>Trigger</th><th>Commit</th><th>Started</th><th>Duration</th></tr></thead>
+      <tbody>
+      {% for run in runs %}
+      <tr><td><a href="/runs/{{ run.id }}">#{{ run.number }}</a></td><td><span class="badge {{ run.status_class }}">{{ run.status_label }}</span></td><td>{{ run.trigger }}</td><td><code>{{ run.commit }}</code></td><td>{{ run.started }}</td><td>{{ run.duration }}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table></div>
+    {% endif %}
+  </section>
+  <section>
+    <div class="section-head"><h2>Job details</h2></div>
+    <div class="panel panel-pad"><dl class="details"><dt>File</dt><dd>{{ file }}</dd><dt>Branch</dt><dd>{{ branch }}</dd><dt>Timeout</dt><dd>{{ timeout }}</dd><dt>Schedule</dt><dd>{{ schedule }}</dd></dl></div>
+  </section>
+</div>
+{% endblock %}

@@ -106,6 +106,7 @@ fn job_commands_get_strict_ssh_settings_and_no_agent() {
     );
     let mut daemon = Command::new(env!("CARGO_BIN_EXE_tide"))
         .arg("serve")
+        .env("TIDE_LISTEN", "localhost:0")
         .env("TIDE_DATA_DIR", &data)
         .spawn()
         .unwrap();

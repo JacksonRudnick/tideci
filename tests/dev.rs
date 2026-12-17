@@ -39,6 +39,7 @@ fn serve_on_an_empty_folder_creates_the_layout_and_database() {
     let data = data_dir("serve_layout");
     let mut child = Command::new(env!("CARGO_BIN_EXE_tide"))
         .arg("serve")
+        .env("TIDE_LISTEN", "localhost:0")
         .env("TIDE_DATA_DIR", &data)
         .spawn()
         .expect("failed to start tide serve");

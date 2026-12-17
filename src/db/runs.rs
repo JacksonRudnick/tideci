@@ -310,6 +310,108 @@ pub async fn enqueue_scheduled(pool: &SqlitePool, job_id: i64, cap: i64) -> Resu
     Ok((number, !full))
 }
 
+/// A run in progress or waiting in the queue, with the step it is on.
+#[derive(Debug)]
+pub struct ActiveRun {
+    pub id: i64,
+    pub job_id: i64,
+    pub job_name: String,
+    pub number: i64,
+    pub status: String,
+    pub queued_at: i64,
+    pub started_at: Option<i64>,
+    pub current_step: Option<String>,
+}
+
+/// Every running and queued run, oldest first.
+pub async fn active(pool: &SqlitePool) -> Result<Vec<ActiveRun>> {
+    let rows = sqlx::query_as!(
+        ActiveRun,
+        "SELECT r.id, r.job_id, j.name AS job_name, r.number, r.status, r.queued_at,
+            r.started_at,
+            (SELECT s.name FROM run_steps s
+             WHERE s.run_id = r.id AND s.status = 'running' ORDER BY s.idx DESC LIMIT 1)
+                AS current_step
+         FROM runs r JOIN jobs j ON j.id = r.job_id
+         WHERE r.status IN ('running', 'queued')
+         ORDER BY CASE WHEN r.status = 'running' THEN 0 ELSE 1 END, r.id",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+/// The latest run status of each job that has run at least once.
+pub async fn latest_statuses(pool: &SqlitePool) -> Result<BTreeMap<i64, String>> {
+    let rows = sqlx::query!(
+        "SELECT job_id, status FROM runs
+         WHERE (job_id, number) IN (SELECT job_id, MAX(number) FROM runs GROUP BY job_id)",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.job_id, row.status))
+        .collect())
+}
+
+/// One run with its job's name, for the run page.
+#[derive(Debug)]
+pub struct RunDetail {
+    pub id: i64,
+    pub job_id: i64,
+    pub job_name: String,
+    pub number: i64,
+    pub status: String,
+    pub trigger_type: String,
+    pub commit_sha: Option<String>,
+    pub fetch_warning: Option<String>,
+    pub failed_step: Option<String>,
+    pub error: Option<String>,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+    pub cancel_requested: bool,
+}
+
+pub async fn detail(pool: &SqlitePool, run_id: i64) -> Result<Option<RunDetail>> {
+    let row = sqlx::query_as!(
+        RunDetail,
+        "SELECT r.id, r.job_id, j.name AS job_name, r.number, r.status, r.trigger_type,
+            v.commit_sha, r.fetch_warning, r.failed_step, r.error,
+            r.started_at, r.finished_at,
+            r.cancel_requested AS \"cancel_requested: bool\"
+         FROM runs r
+         JOIN jobs j ON j.id = r.job_id
+         LEFT JOIN job_file_versions v ON v.id = r.version_id
+         WHERE r.id = ?",
+        run_id
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+/// How many runs a job has recorded.
+pub async fn count_for_job(pool: &SqlitePool, job_id: i64) -> Result<i64> {
+    let count = sqlx::query_scalar!(
+        "SELECT COUNT(*) AS \"n!\" FROM runs WHERE job_id = ?",
+        job_id
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(count)
+}
+
+pub async fn running_count(pool: &SqlitePool, job_id: i64) -> Result<i64> {
+    let count = sqlx::query_scalar!(
+        "SELECT COUNT(*) AS \"n!\" FROM runs WHERE job_id = ? AND status = 'running'",
+        job_id
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(count)
+}
+
 /// The status of a run, or nothing if there is no such run.
 pub async fn status(pool: &SqlitePool, run_id: i64) -> Result<Option<String>> {
     let status = sqlx::query_scalar!("SELECT status FROM runs WHERE id = ?", run_id)

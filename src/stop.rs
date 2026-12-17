@@ -17,6 +17,7 @@ static REQUESTED: Mutex<Option<Stop>> = Mutex::new(None);
 pub struct Cancel {
     requested: AtomicBool,
     forced: AtomicBool,
+    shutdown_deadline: Mutex<Option<Instant>>,
 }
 
 impl Cancel {
@@ -32,6 +33,20 @@ impl Cancel {
 
     pub fn forced(&self) -> bool {
         self.forced.load(Ordering::SeqCst)
+    }
+
+    pub fn set_shutdown_deadline(&self, deadline: Instant) {
+        *self
+            .shutdown_deadline
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(deadline);
+    }
+
+    pub fn shutdown_expired(&self) -> bool {
+        self.shutdown_deadline
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some_and(|deadline| Instant::now() >= deadline)
     }
 }
 

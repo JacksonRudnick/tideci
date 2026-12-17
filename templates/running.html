@@ -1,0 +1,51 @@
+{% extends "app.html" %}
+{% block title %}Running · tideci{% endblock %}
+{% block crumb %}Running{% endblock %}
+{% block main %}
+<div class="heading"><div><h1>Running</h1><p>Active runs and jobs waiting to start.</p></div></div>
+<div class="overview">
+  <section>
+    <div class="section-head"><h2>Active runs</h2><span>{{ running_count }} active</span></div>
+    {% if running.is_empty() %}
+    <div class="panel empty"><p>Nothing is running right now.</p></div>
+    {% else %}
+    <div class="panel">
+      {% for run in running %}
+      <div class="run-card">
+        <div class="run-card-head">
+          <div><strong><a href="/jobs/{{ run.job_id }}">{{ run.job_name }}</a> <span class="minor">#{{ run.number }}</span></strong><span class="secondary">{{ run.job_path }} · <span data-since="{{ run.since }}">{{ run.elapsed }}</span> elapsed</span></div>
+          <span class="badge {{ run.status_class }}">{{ run.status_label }}</span>
+        </div>
+        <p class="secondary run-meta">{{ run.step }}</p>
+        <div class="btn-row">
+          <a class="btn" href="/runs/{{ run.run_id }}">View live log</a>
+          <form method="post" action="/runs/{{ run.run_id }}/cancel"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="next" value="/running"><button class="btn btn-danger" type="submit">Cancel run</button></form>
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+    {% endif %}
+  </section>
+  <section>
+    <div class="section-head"><h2>Queue</h2><span>{{ queued_count }} waiting</span></div>
+    {% if queued.is_empty() %}
+    <div class="panel empty"><p>The queue is empty.</p></div>
+    {% else %}
+    <div class="panel">
+      {% for run in queued %}
+      <div class="run-card">
+        <div class="run-card-head">
+          <div><strong><a href="/jobs/{{ run.job_id }}">{{ run.job_name }}</a> <span class="minor">#{{ run.number }}</span></strong><span class="secondary">{{ run.job_path }} · queued <span data-since="{{ run.since }}" data-ago="1">{{ run.elapsed }}</span> ago</span></div>
+          <span class="badge {{ run.status_class }}">{{ run.status_label }}</span>
+        </div>
+        <div class="btn-row">
+          <a class="btn" href="/runs/{{ run.run_id }}">View run</a>
+          <form method="post" action="/runs/{{ run.run_id }}/cancel"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="next" value="/running"><button class="btn btn-danger" type="submit">Cancel</button></form>
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+    {% endif %}
+  </section>
+</div>
+{% endblock %}

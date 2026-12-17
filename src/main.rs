@@ -13,11 +13,13 @@ mod params;
 mod poll;
 mod process;
 mod protocol;
+mod recovery;
 mod runner;
 mod server;
 mod ssh;
 mod stop;
 mod supervisor;
+mod web;
 
 fn main() {
     cli::run();

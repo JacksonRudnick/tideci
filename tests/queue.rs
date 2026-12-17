@@ -13,6 +13,7 @@ impl Daemon {
     fn start(data: &Path) -> Self {
         let child = Command::new(env!("CARGO_BIN_EXE_tide"))
             .arg("serve")
+            .env("TIDE_LISTEN", "localhost:0")
             .env("TIDE_DATA_DIR", data)
             .spawn()
             .expect("failed to start tide serve");
