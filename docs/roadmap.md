@@ -190,8 +190,8 @@ Goal: jobs run on their own and tell you when something breaks. **After this pha
 **Done when:** a path like `../../etc/passwd` in the workspace browser is refused, with a test for it.
 
 ### M14: export and import (M)
-- [ ] TOML export, secrets encrypted with `age`
-- [ ] Import with passphrase, preview, merge
+- [x] TOML export, secrets encrypted with `age`
+- [x] Import with passphrase, preview, merge
 
 **Done when:** export, wipe the data folder, set up fresh, import, and every job and secret comes back.
 

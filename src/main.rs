@@ -3,6 +3,7 @@ mod config;
 mod db;
 mod dev;
 mod dispatcher;
+mod export;
 mod git;
 mod globals;
 mod lifecycle;

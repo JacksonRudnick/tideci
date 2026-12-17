@@ -358,3 +358,12 @@ if (scheduleInput) {
   });
 }
 
+const importFile = document.querySelector('[data-import-file]');
+if (importFile) {
+  importFile.addEventListener('change', async () => {
+    const file = importFile.files && importFile.files[0];
+    const target = document.getElementById('import-content');
+    if (!file || !target) return;
+    target.value = await file.text();
+  });
+}

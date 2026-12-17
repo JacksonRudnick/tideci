@@ -376,7 +376,7 @@ Navigation is a sidebar with **Overview**, **Running**, **Jobs**, and **Settings
 - **Running:** active runs and queued jobs. Each active entry shows the current step, elapsed time, a link to the live log, and Cancel.
 - **Run page:** step list with statuses, live or finished log, params used, a "view job file" link, and a diff against the previous version. The log follows new output and pauses when the user scrolls up, with a Resume following control.
 - **Workspace browser:** read-only tree and text file viewer. Every requested path is resolved (including `..` and symlinks) and must stay inside the job's `workspace/`. Text files only, capped at 1 MiB; larger files show only their size, binary files show "binary file". Files are shown as written, with no secret masking.
-- **Settings:** base URL, SSH public key, timezone, max concurrent runs, max log size, and retention. The timezone is used when scheduling is added; retention cleanup is not built yet. Future: ntfy, known hosts, export/import.
+- **Settings:** base URL, SSH public key, timezone, max concurrent runs, max log size, retention, export, and import. The timezone is used for scheduling; retention cleanup is not built yet. Future: ntfy, known hosts.
 
 ---
 
@@ -529,7 +529,7 @@ Uses sqlx, WAL mode, and numbered migration files.
 
 ## 13. Module layout
 
-As built after M10. Notifications, retention, and export/import are still to come.
+As built after M14. Notifications and retention are still to come.
 
 ```
 src/
@@ -556,6 +556,7 @@ src/
   ssh.rs             tideci's key, built-in known_hosts, GIT_SSH_COMMAND
   dev.rs             `tide dev` commands
   recovery.rs        `tide reset-password` and `tide set-base-url`
+  export.rs          TOML export, age passphrase secrets, import preview and merge
   web.rs             web server: setup, login/logout, settings, folders/jobs/runs pages, CSRF, throttling
   db/
     mod.rs           pool, WAL, migrations, time helper
@@ -568,7 +569,7 @@ src/
 templates/            Askama templates, CSS, and small page scripts
 ```
 
-Not yet built: log retention, `notify/`, and `export.rs`.
+Not yet built: log retention and `notify/`.
 
 ## 14. Build order
 

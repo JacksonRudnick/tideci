@@ -28,3 +28,4 @@ tokio-stream = "0.1.19"
 toml = "1.2.1"
 chrono = "0.4.46"
 croner = "5.0.2"
+age = { version = "0.13", features = ["armor"] }

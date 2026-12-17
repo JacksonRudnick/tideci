@@ -28,6 +28,7 @@ use url::Url;
 use crate::db;
 use crate::db::jobs::{self, FolderRow, JobRow, NewJob};
 use crate::db::runs;
+use crate::export;
 use crate::lifecycle::{self, Context};
 use crate::log::utc_timestamp;
 use crate::logs::{self, LogLine};
@@ -50,6 +51,13 @@ struct App {
     trust_proxy: bool,
     data_dir: PathBuf,
     logs: logs::Registry,
+    pending_imports: Arc<Mutex<HashMap<String, PendingImport>>>,
+}
+
+struct PendingImport {
+    session: String,
+    expires: Instant,
+    prepared: export::PreparedImport,
 }
 
 struct Attempt {
@@ -103,6 +111,7 @@ struct SettingsPage<'a> {
     section: &'a str,
     error: &'a str,
     saved: bool,
+    imported: bool,
     settings: Settings,
     ssh_public_key: String,
 }
@@ -182,6 +191,7 @@ pub async fn router(
         trust_proxy,
         data_dir,
         logs,
+        pending_imports: Arc::new(Mutex::new(HashMap::new())),
     };
     Ok(Router::new()
         .route("/", get(overview))
@@ -189,6 +199,11 @@ pub async fn router(
         .route("/login", get(login_page).post(login))
         .route("/logout", post(logout))
         .route("/settings", get(settings_page).post(save_settings))
+        .route("/settings/export", post(export_settings))
+        .route("/import", post(import_submit))
+        .route("/import/{token}", get(import_preview))
+        .route("/import/{token}/merge", post(import_merge))
+        .route("/import/{token}/cancel", post(import_cancel))
         .route("/schedule-preview", get(schedule_preview))
         .route("/running", get(running_page))
         .route("/jobs", get(jobs_page).post(create_job))
@@ -929,7 +944,17 @@ async fn logout(
     )
 }
 
-async fn settings_page(State(app): State<App>, headers: HeaderMap) -> WebResult {
+#[derive(Deserialize, Default)]
+struct SettingsQuery {
+    #[serde(default)]
+    imported: Option<String>,
+}
+
+async fn settings_page(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(query): Query<SettingsQuery>,
+) -> WebResult {
     if session_user(&app.pool, &headers)
         .await
         .map_err(internal)?
@@ -939,12 +964,14 @@ async fn settings_page(State(app): State<App>, headers: HeaderMap) -> WebResult 
     }
     let settings = settings_values(&app.pool).await.map_err(internal)?;
     let ssh_public_key = ssh::public_key(&app.data_dir).unwrap_or_default();
+    let imported = query.imported.is_some();
     csrf_page(&app, &headers, |csrf| {
         render(SettingsPage {
             csrf,
             section: "settings",
             error: "",
             saved: false,
+            imported,
             settings,
             ssh_public_key,
         })
@@ -972,6 +999,7 @@ async fn save_settings(
             section: "settings",
             error: &error,
             saved: false,
+            imported: false,
             settings: form.settings,
             ssh_public_key,
         });
@@ -1006,6 +1034,7 @@ async fn save_settings(
         section: "settings",
         error: "",
         saved: true,
+        imported: false,
         settings: form.settings,
         ssh_public_key,
     })?;
@@ -1019,6 +1048,207 @@ async fn save_settings(
             "Lax",
         ),
     )
+}
+
+#[derive(Deserialize)]
+struct ExportForm {
+    csrf: String,
+    passphrase: String,
+}
+
+async fn render_settings_message(
+    app: &App,
+    csrf: &str,
+    error: &str,
+    saved: bool,
+    imported: bool,
+) -> WebResult {
+    let settings = settings_values(&app.pool).await.map_err(internal)?;
+    let ssh_public_key = ssh::public_key(&app.data_dir).unwrap_or_default();
+    render(SettingsPage {
+        csrf,
+        section: "settings",
+        error,
+        saved,
+        imported,
+        settings,
+        ssh_public_key,
+    })
+}
+
+async fn export_settings(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Form(form): Form<ExportForm>,
+) -> WebResult {
+    if let Some(redirect) = gate(&app, &headers).await? {
+        return Ok(redirect);
+    }
+    check_csrf(&app, &headers, &form.csrf)?;
+    match export::export_toml(&app.pool, &form.passphrase).await {
+        Ok(toml) => Ok((
+            [
+                (
+                    header::CONTENT_TYPE,
+                    "application/toml; charset=utf-8".to_owned(),
+                ),
+                (
+                    header::CONTENT_DISPOSITION,
+                    "attachment; filename=\"tideci-export.toml\"".to_owned(),
+                ),
+            ],
+            toml,
+        )
+            .into_response()),
+        Err(error) => render_settings_message(&app, &form.csrf, &error, false, false).await,
+    }
+}
+
+#[derive(Deserialize)]
+struct ImportForm {
+    csrf: String,
+    passphrase: String,
+    content: String,
+}
+
+fn session_digest(headers: &HeaderMap) -> String {
+    cookie(headers, SESSION_COOKIE).map_or_else(String::new, digest)
+}
+
+async fn import_submit(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Form(form): Form<ImportForm>,
+) -> WebResult {
+    if let Some(redirect) = gate(&app, &headers).await? {
+        return Ok(redirect);
+    }
+    check_csrf(&app, &headers, &form.csrf)?;
+    match export::prepare(
+        &app.pool,
+        &form.content,
+        &form.passphrase,
+        chrono::Utc::now(),
+    )
+    .await
+    {
+        Ok(prepared) => {
+            let token = random_token().map_err(internal)?;
+            let session = session_digest(&headers);
+            let mut pending = app.pending_imports.lock().map_err(internal)?;
+            let now = Instant::now();
+            pending.retain(|_, item| item.expires > now);
+            pending.insert(
+                token.clone(),
+                PendingImport {
+                    session,
+                    expires: now + Duration::from_secs(600),
+                    prepared,
+                },
+            );
+            Ok(Redirect::to(&format!("/import/{token}")).into_response())
+        }
+        Err(error) => render_settings_message(&app, &form.csrf, &error, false, false).await,
+    }
+}
+
+#[derive(Template)]
+#[template(path = "import_preview.html")]
+struct ImportPreviewPage {
+    csrf: String,
+    section: &'static str,
+    token: String,
+    folders_added: Vec<String>,
+    jobs_added: Vec<String>,
+    jobs_updated: Vec<String>,
+    settings_changed: Vec<String>,
+    secret_count: usize,
+}
+
+async fn import_preview(
+    State(app): State<App>,
+    headers: HeaderMap,
+    AxumPath(token): AxumPath<String>,
+) -> WebResult {
+    if let Some(redirect) = gate(&app, &headers).await? {
+        return Ok(redirect);
+    }
+    let session = session_digest(&headers);
+    let preview = {
+        let mut pending = app.pending_imports.lock().map_err(internal)?;
+        let now = Instant::now();
+        pending.retain(|_, item| item.expires > now);
+        let Some(item) = pending.get(&token).filter(|item| item.session == session) else {
+            return Err(StatusCode::NOT_FOUND);
+        };
+        item.prepared.preview.clone()
+    };
+    csrf_page(&app, &headers, move |csrf| {
+        render(ImportPreviewPage {
+            csrf: csrf.to_owned(),
+            section: "settings",
+            token,
+            folders_added: preview.folders_added,
+            jobs_added: preview.jobs_added,
+            jobs_updated: preview.jobs_updated,
+            settings_changed: preview.settings_changed,
+            secret_count: preview.secret_count,
+        })
+    })
+    .await
+}
+
+async fn import_merge(
+    State(app): State<App>,
+    headers: HeaderMap,
+    AxumPath(token): AxumPath<String>,
+    Form(form): Form<CsrfForm>,
+) -> WebResult {
+    if let Some(redirect) = gate(&app, &headers).await? {
+        return Ok(redirect);
+    }
+    check_csrf(&app, &headers, &form.csrf)?;
+    let session = session_digest(&headers);
+    let prepared = {
+        let mut pending = app.pending_imports.lock().map_err(internal)?;
+        let now = Instant::now();
+        pending.retain(|_, item| item.expires > now);
+        match pending.get(&token) {
+            Some(item) if item.session == session => {}
+            _ => return Err(StatusCode::NOT_FOUND),
+        }
+        pending
+            .remove(&token)
+            .ok_or(StatusCode::NOT_FOUND)?
+            .prepared
+    };
+    match export::apply(&app.pool, &app.data_dir, &prepared, chrono::Utc::now()).await {
+        Ok(()) => Ok(Redirect::to("/settings?imported=1").into_response()),
+        Err(error) => render_settings_message(&app, &form.csrf, &error, false, false).await,
+    }
+}
+
+async fn import_cancel(
+    State(app): State<App>,
+    headers: HeaderMap,
+    AxumPath(token): AxumPath<String>,
+    Form(form): Form<CsrfForm>,
+) -> WebResult {
+    if let Some(redirect) = gate(&app, &headers).await? {
+        return Ok(redirect);
+    }
+    check_csrf(&app, &headers, &form.csrf)?;
+    let session = session_digest(&headers);
+    let mut pending = app.pending_imports.lock().map_err(internal)?;
+    let now = Instant::now();
+    pending.retain(|_, item| item.expires > now);
+    if pending
+        .get(&token)
+        .is_some_and(|item| item.session == session)
+    {
+        pending.remove(&token);
+    }
+    Ok(Redirect::to("/settings").into_response())
 }
 
 // --- Jobs, folders and runs pages ---

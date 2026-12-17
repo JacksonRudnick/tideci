@@ -1819,3 +1819,567 @@ fn timezone_changes_recompute_due_times_and_unrelated_edits_keep_them() {
     let due = next_due(&server);
     assert_eq!(due % 86400, 3 * 3600, "03:00 UTC: {due}");
 }
+
+fn export_body(server: &Server, session: &str, passphrase: &str) -> String {
+    let (page, cookies) = authed_page(server, session, "/settings");
+    let token = csrf(&page);
+    let response = server.request(
+        "POST",
+        "/settings/export",
+        &cookies,
+        &format!("csrf={token}&passphrase={}", enc(passphrase)),
+    );
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    response_body(&response)
+}
+
+#[test]
+fn settings_export_downloads_toml_without_plaintext_secrets() {
+    let server = Server::start("web_export_download");
+    let session = server.complete_setup();
+    let (page, cookies) = authed_page(&server, &session, "/folders/new");
+    let token = csrf(&page);
+    assert!(
+        server
+            .request(
+                "POST",
+                "/folders",
+                &cookies,
+                &format!("csrf={token}&name=Team&parent_id=")
+            )
+            .starts_with("HTTP/1.1 303")
+    );
+    let url = repo(
+        "web_export_download_repo",
+        "return { steps = { { name = \"a\", run = { \"true\" } } } }\n",
+    );
+    let (page, cookies) = authed_page(&server, &session, "/jobs/new");
+    let token = csrf(&page);
+    let body = format!(
+        "csrf={token}&name=Build&folder_id=1&repo_url={}&branch=main&file_path=tide.lua",
+        enc(&url)
+    );
+    assert!(
+        server
+            .request("POST", "/jobs", &cookies, &body)
+            .starts_with("HTTP/1.1 303")
+    );
+    for form in [
+        "key=PLAIN&value=ordinary",
+        "key=TOKEN&value=env-secret&secret=1",
+    ] {
+        let (page, cookies) = authed_page(&server, &session, "/jobs/1/config");
+        let token = csrf(&page);
+        let saved = server.request(
+            "POST",
+            "/jobs/1/env",
+            &cookies,
+            &format!("csrf={token}&{form}"),
+        );
+        assert!(saved.starts_with("HTTP/1.1 303"), "{saved}");
+    }
+    let (page, cookies) = authed_page(&server, &session, "/jobs/1/config");
+    let token = csrf(&page);
+    let saved = server.request(
+        "POST",
+        "/jobs/1/overrides",
+        &cookies,
+        &format!("csrf={token}&name=api_key&value=param-secret&secret=1"),
+    );
+    assert!(saved.starts_with("HTTP/1.1 303"), "{saved}");
+
+    let (page, cookies) = authed_page(&server, &session, "/settings");
+    let token = csrf(&page);
+    let saved = server.request(
+        "POST",
+        "/settings",
+        &cookies,
+        &format!(
+            "csrf={token}&base_url=http%3A%2F%2Flocalhost%3A8080&timezone=Europe%2FBerlin&max_concurrent=3&max_log_mb=20&retention_days=45"
+        ),
+    );
+    assert!(saved.starts_with("HTTP/1.1 200"), "{saved}");
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let pool = sqlx::SqlitePool::connect(&format!(
+            "sqlite:{}",
+            server.data.join("tideci.db").display()
+        ))
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO settings (key, value, is_secret) VALUES ('ntfy_token', 'ntfy-secret', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    });
+
+    let (page, cookies) = authed_page(&server, &session, "/settings");
+    assert!(page.contains("Export") && page.contains("Import"), "{page}");
+    assert!(
+        page.contains("type=\"file\"") && page.contains("data-import-file"),
+        "{page}"
+    );
+    let token = csrf(&page);
+    let refused = server.request(
+        "POST",
+        "/settings/export",
+        &cookies,
+        &format!("csrf={token}&passphrase="),
+    );
+    assert!(refused.starts_with("HTTP/1.1 200"), "{refused}");
+    assert!(refused.contains("Enter a passphrase"), "{refused}");
+
+    let (page, cookies) = authed_page(&server, &session, "/settings");
+    let token = csrf(&page);
+    let response = server.request(
+        "POST",
+        "/settings/export",
+        &cookies,
+        &format!("csrf={token}&passphrase=test-pass"),
+    );
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(
+        header(&response, "content-disposition")
+            .contains("attachment; filename=\"tideci-export.toml\""),
+        "{response}"
+    );
+    assert!(
+        header(&response, "content-type").contains("toml"),
+        "{response}"
+    );
+    let body = response_body(&response);
+    assert!(body.contains("format_version = 1"), "{body}");
+    assert!(body.contains("BEGIN AGE ENCRYPTED FILE"), "{body}");
+    assert!(body.contains("path = \"Team/Build\""), "{body}");
+    for secret in ["env-secret", "param-secret", "ntfy-secret"] {
+        assert!(!body.contains(secret), "secret leaked: {secret}\n{body}");
+    }
+    let _ = export_body;
+}
+
+fn create_export_fixture(server: &Server, session: &str, passphrase: &str) -> String {
+    let (page, cookies) = authed_page(server, session, "/folders/new");
+    let token = csrf(&page);
+    assert!(
+        server
+            .request(
+                "POST",
+                "/folders",
+                &cookies,
+                &format!("csrf={token}&name=Work&parent_id=")
+            )
+            .starts_with("HTTP/1.1 303")
+    );
+    let url = repo(
+        "web_export_import_repo",
+        r#"return {
+  params = { api_key = "", who = "" },
+  steps = {
+    { name = "check", run = { "sh", "-c", "test \"$PLAIN\" = yes && test \"$TOKEN\" = env-secret && test \"{{api_key}}\" = param-secret && test \"{{who}}\" = world && echo restored-secrets" } },
+  },
+}
+"#,
+    );
+    let (page, cookies) = authed_page(server, session, "/jobs/new");
+    let token = csrf(&page);
+    let body = format!(
+        "csrf={token}&name=Inside&folder_id=1&repo_url={}&branch=main&file_path=tide.lua",
+        enc(&url)
+    );
+    assert!(
+        server
+            .request("POST", "/jobs", &cookies, &body)
+            .starts_with("HTTP/1.1 303")
+    );
+    for form in ["key=PLAIN&value=yes", "key=TOKEN&value=env-secret&secret=1"] {
+        let (page, cookies) = authed_page(server, session, "/jobs/1/config");
+        let token = csrf(&page);
+        let saved = server.request(
+            "POST",
+            "/jobs/1/env",
+            &cookies,
+            &format!("csrf={token}&{form}"),
+        );
+        assert!(saved.starts_with("HTTP/1.1 303"), "{saved}");
+    }
+    for form in [
+        "name=api_key&value=param-secret&secret=1",
+        "name=who&value=world",
+    ] {
+        let (page, cookies) = authed_page(server, session, "/jobs/1/config");
+        let token = csrf(&page);
+        let saved = server.request(
+            "POST",
+            "/jobs/1/overrides",
+            &cookies,
+            &format!("csrf={token}&{form}"),
+        );
+        assert!(saved.starts_with("HTTP/1.1 303"), "{saved}");
+    }
+    let (page, cookies) = authed_page(server, session, "/jobs/1/config");
+    let token = csrf(&page);
+    let body = format!(
+        "csrf={token}&name=Inside&folder_id=1&repo_url={}&branch=main&file_path=tide.lua&timeout_secs=120&queue_cap=4&schedule={}&catch_up=1&notify_on_failure=1",
+        enc(&url),
+        enc("0 3 * * *")
+    );
+    let saved = server.request("POST", "/jobs/1/config", &cookies, &body);
+    assert!(saved.starts_with("HTTP/1.1 303"), "{saved}");
+    let (page, cookies) = authed_page(server, session, "/settings");
+    let token = csrf(&page);
+    let saved = server.request(
+        "POST",
+        "/settings",
+        &cookies,
+        &format!(
+            "csrf={token}&base_url=http%3A%2F%2Flocalhost%3A8080&timezone=Europe%2FBerlin&max_concurrent=3&max_log_mb=20&retention_days=45"
+        ),
+    );
+    assert!(saved.starts_with("HTTP/1.1 200"), "{saved}");
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let pool = sqlx::SqlitePool::connect(&format!(
+            "sqlite:{}",
+            server.data.join("tideci.db").display()
+        ))
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO settings (key, value, is_secret) VALUES ('ntfy_token', 'ntfy-secret', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    });
+    export_body(server, session, passphrase)
+}
+
+#[test]
+fn export_can_be_imported_into_a_fresh_server_with_jobs_settings_and_secrets() {
+    let source = Server::start("web_import_roundtrip_source");
+    let source_session = source.complete_setup();
+    let exported = create_export_fixture(&source, &source_session, "round-trip-pass");
+
+    let target = Server::start("web_import_roundtrip_target");
+    let session = target.complete_setup();
+    let (page, cookies) = authed_page(&target, &session, "/settings");
+    let token = csrf(&page);
+    let wrong = target.request(
+        "POST",
+        "/import",
+        &cookies,
+        &format!("csrf={token}&passphrase=wrong&content={}", enc(&exported)),
+    );
+    assert!(wrong.starts_with("HTTP/1.1 200"), "{wrong}");
+    assert!(
+        wrong.contains("Wrong passphrase or corrupt export file."),
+        "{wrong}"
+    );
+    assert_eq!(
+        target
+            .request("GET", "/jobs", &session, "")
+            .matches("Inside")
+            .count(),
+        0
+    );
+
+    let (page, cookies) = authed_page(&target, &session, "/settings");
+    let token = csrf(&page);
+    let prepared = target.request(
+        "POST",
+        "/import",
+        &cookies,
+        &format!(
+            "csrf={token}&passphrase=round-trip-pass&content={}",
+            enc(&exported)
+        ),
+    );
+    assert!(prepared.starts_with("HTTP/1.1 303"), "{prepared}");
+    let location = header(&prepared, "location");
+    assert!(location.starts_with("/import/"), "{location}");
+
+    let (preview, cookies) = authed_page(&target, &session, &location);
+    assert!(preview.contains("Import preview"), "{preview}");
+    assert!(preview.contains("Folders to add"), "{preview}");
+    assert!(preview.contains("Work"), "{preview}");
+    assert!(
+        preview.contains("Jobs to add") && preview.contains("Work/Inside"),
+        "{preview}"
+    );
+    assert!(preview.contains("Settings to overwrite"), "{preview}");
+    assert!(preview.contains("timezone"), "{preview}");
+    assert!(preview.contains("ntfy_token"), "{preview}");
+    assert!(preview.contains("3 secret values"), "{preview}");
+    for secret in ["env-secret", "param-secret", "ntfy-secret"] {
+        assert!(
+            !preview.contains(secret),
+            "secret leaked in preview: {secret}"
+        );
+    }
+
+    let token = csrf(&preview);
+    let merged = target.request(
+        "POST",
+        &format!("{location}/merge"),
+        &cookies,
+        &format!("csrf={token}"),
+    );
+    assert!(merged.starts_with("HTTP/1.1 303"), "{merged}");
+    assert_eq!(header(&merged, "location"), "/settings?imported=1");
+
+    let settings = target.request("GET", "/settings?imported=1", &session, "");
+    assert!(settings.contains("Import complete."), "{settings}");
+    assert!(settings.contains("value=\"Europe/Berlin\""), "{settings}");
+    assert!(
+        settings
+            .contains("name=\"max_concurrent\" type=\"number\" min=\"1\" max=\"256\" value=\"3\""),
+        "{settings}"
+    );
+    assert!(settings.contains("value=\"45\""), "{settings}");
+
+    let jobs = target.request("GET", "/jobs", &session, "");
+    assert!(jobs.contains("Work") && jobs.contains("Inside"), "{jobs}");
+    let job = target.request("GET", "/jobs/1", &session, "");
+    assert!(job.contains("0 3 * * *"), "{job}");
+    let config = target.request("GET", "/jobs/1/config", &session, "");
+    for key in ["PLAIN", "TOKEN", "api_key", "who"] {
+        assert!(config.contains(key), "missing {key}: {config}");
+    }
+    for secret in ["env-secret", "param-secret"] {
+        assert!(
+            !config.contains(secret),
+            "secret leaked in config: {secret}"
+        );
+    }
+    let token_restored: i64 = tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let pool =
+            sqlx::SqlitePool::connect(&format!("sqlite:{}", target.data.join("tideci.db").display()))
+                .await
+                .unwrap();
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM settings WHERE key = 'ntfy_token' AND value = 'ntfy-secret' AND is_secret = 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    });
+    assert_eq!(token_restored, 1);
+
+    let (run_page, cookies) = authed_page(&target, &session, "/jobs/1/run");
+    let token = csrf(&run_page);
+    let started = target.request(
+        "POST",
+        "/jobs/1/run",
+        &cookies,
+        &format!("csrf={token}&version="),
+    );
+    assert!(started.starts_with("HTTP/1.1 303"), "{started}");
+    let run_location = header(&started, "location");
+    let run_id: i64 = run_location.rsplit('/').next().unwrap().parse().unwrap();
+    wait_for_run_page(&target, &session, run_id, "restored-secrets");
+    let page = target.request("GET", &run_location, &session, "");
+    assert!(page.contains("Passed"), "{page}");
+}
+
+#[test]
+fn import_merge_overwrites_matching_jobs_and_keeps_unrelated_jobs() {
+    let source = Server::start("web_import_merge_source");
+    let source_session = source.complete_setup();
+    let source_url = repo(
+        "web_import_merge_source_repo",
+        "return { steps = { { name = \"a\", run = { \"true\" } } } }\n",
+    );
+    let (page, cookies) = authed_page(&source, &source_session, "/folders/new");
+    let token = csrf(&page);
+    assert!(
+        source
+            .request(
+                "POST",
+                "/folders",
+                &cookies,
+                &format!("csrf={token}&name=Team&parent_id=")
+            )
+            .starts_with("HTTP/1.1 303")
+    );
+    let (page, cookies) = authed_page(&source, &source_session, "/jobs/new");
+    let token = csrf(&page);
+    let body = format!(
+        "csrf={token}&name=Build&folder_id=1&repo_url={}&branch=main&file_path=tide.lua",
+        enc(&source_url)
+    );
+    assert!(
+        source
+            .request("POST", "/jobs", &cookies, &body)
+            .starts_with("HTTP/1.1 303")
+    );
+    for (path, form) in [
+        ("env", "key=FROM&value=source"),
+        ("env", "key=TOKEN&value=source-secret&secret=1"),
+        ("overrides", "name=who&value=source-world"),
+    ] {
+        let (page, cookies) = authed_page(&source, &source_session, "/jobs/1/config");
+        let token = csrf(&page);
+        let saved = source.request(
+            "POST",
+            &format!("/jobs/1/{path}"),
+            &cookies,
+            &format!("csrf={token}&{form}"),
+        );
+        assert!(saved.starts_with("HTTP/1.1 303"), "{saved}");
+    }
+    let (page, cookies) = authed_page(&source, &source_session, "/jobs/1/config");
+    let token = csrf(&page);
+    let body = format!(
+        "csrf={token}&name=Build&folder_id=1&repo_url={}&branch=main&file_path=tide.lua&timeout_secs=99&queue_cap=4&schedule={}&catch_up=1&notify_on_failure=1",
+        enc(&source_url),
+        enc("0 4 * * *")
+    );
+    assert!(
+        source
+            .request("POST", "/jobs/1/config", &cookies, &body)
+            .starts_with("HTTP/1.1 303")
+    );
+    let (page, cookies) = authed_page(&source, &source_session, "/settings");
+    let token = csrf(&page);
+    let saved = source.request(
+        "POST",
+        "/settings",
+        &cookies,
+        &format!(
+            "csrf={token}&base_url=http%3A%2F%2Flocalhost%3A8080&timezone=Europe%2FBerlin&max_concurrent=4&max_log_mb=50&retention_days=30"
+        ),
+    );
+    assert!(saved.starts_with("HTTP/1.1 200"), "{saved}");
+    let exported = export_body(&source, &source_session, "merge-pass");
+
+    let target = Server::start("web_import_merge_target");
+    let session = target.complete_setup();
+    let (page, cookies) = authed_page(&target, &session, "/folders/new");
+    let token = csrf(&page);
+    assert!(
+        target
+            .request(
+                "POST",
+                "/folders",
+                &cookies,
+                &format!("csrf={token}&name=Team&parent_id=")
+            )
+            .starts_with("HTTP/1.1 303")
+    );
+    let (page, cookies) = authed_page(&target, &session, "/jobs/new");
+    let token = csrf(&page);
+    let body = format!(
+        "csrf={token}&name=Build&folder_id=1&repo_url=file%3A%2F%2F%2Fold&branch=old&file_path=old.lua"
+    );
+    assert!(
+        target
+            .request("POST", "/jobs", &cookies, &body)
+            .starts_with("HTTP/1.1 303")
+    );
+    let (page, cookies) = authed_page(&target, &session, "/jobs/new");
+    let token = csrf(&page);
+    let body = format!(
+        "csrf={token}&name=Keep&folder_id=&repo_url=file%3A%2F%2F%2Fkeep&branch=main&file_path=tide.lua"
+    );
+    assert!(
+        target
+            .request("POST", "/jobs", &cookies, &body)
+            .starts_with("HTTP/1.1 303")
+    );
+    for (job, form) in [
+        (1, "key=FROM&value=old"),
+        (1, "key=OLD&value=stale"),
+        (1, "name=who&value=old-world"),
+        (2, "key=KEEP&value=stay"),
+    ] {
+        let (page, cookies) = authed_page(&target, &session, "/jobs/1/config");
+        let token = csrf(&page);
+        let path = if form.starts_with("name=") {
+            format!("/jobs/{job}/overrides")
+        } else {
+            format!("/jobs/{job}/env")
+        };
+        let saved = target.request("POST", &path, &cookies, &format!("csrf={token}&{form}"));
+        assert!(saved.starts_with("HTTP/1.1 303"), "{saved}");
+    }
+
+    let (page, cookies) = authed_page(&target, &session, "/settings");
+    let token = csrf(&page);
+    let prepared = target.request(
+        "POST",
+        "/import",
+        &cookies,
+        &format!(
+            "csrf={token}&passphrase=merge-pass&content={}",
+            enc(&exported)
+        ),
+    );
+    assert!(prepared.starts_with("HTTP/1.1 303"), "{prepared}");
+    let location = header(&prepared, "location");
+    let (preview, cookies) = authed_page(&target, &session, &location);
+    assert!(preview.contains("Jobs to update"), "{preview}");
+    assert!(preview.contains("Team/Build"), "{preview}");
+    assert!(
+        preview.contains("<h2>Jobs to add</h2></div>\n<p class=\"hint\">None.</p>"),
+        "{preview}"
+    );
+    assert!(!preview.contains("source-secret"), "{preview}");
+    let token = csrf(&preview);
+    let cancelled = target.request(
+        "POST",
+        &format!("{location}/cancel"),
+        &cookies,
+        &format!("csrf={token}"),
+    );
+    assert!(cancelled.starts_with("HTTP/1.1 303"), "{cancelled}");
+    assert!(
+        target
+            .request("GET", &location, &session, "")
+            .starts_with("HTTP/1.1 404")
+    );
+
+    let (page, cookies) = authed_page(&target, &session, "/settings");
+    let token = csrf(&page);
+    let prepared = target.request(
+        "POST",
+        "/import",
+        &cookies,
+        &format!(
+            "csrf={token}&passphrase=merge-pass&content={}",
+            enc(&exported)
+        ),
+    );
+    assert!(prepared.starts_with("HTTP/1.1 303"), "{prepared}");
+    let location = header(&prepared, "location");
+    let (preview, cookies) = authed_page(&target, &session, &location);
+    let token = csrf(&preview);
+    let merged = target.request(
+        "POST",
+        &format!("{location}/merge"),
+        &cookies,
+        &format!("csrf={token}"),
+    );
+    assert!(merged.starts_with("HTTP/1.1 303"), "{merged}");
+
+    let config = target.request("GET", "/jobs/1/config", &session, "");
+    assert!(config.contains("value=\"source\""), "{config}");
+    assert!(
+        !config.contains("OLD") && !config.contains("stale"),
+        "{config}"
+    );
+    assert!(!config.contains("source-secret"), "{config}");
+    assert!(config.contains("value=\"source-world\""), "{config}");
+    assert!(!config.contains("old-world"), "{config}");
+    assert!(config.contains("value=\"99\""), "{config}");
+    assert!(config.contains("value=\"0 4 * * *\""), "{config}");
+    assert!(config.contains("value=\"4\""), "{config}");
+    let keep = target.request("GET", "/jobs/2/config", &session, "");
+    assert!(
+        keep.contains("Keep") && keep.contains("KEEP") && keep.contains("stay"),
+        "{keep}"
+    );
+    assert!(keep.contains("value=\"main\""), "{keep}");
+    let settings = target.request("GET", "/settings", &session, "");
+    assert!(settings.contains("value=\"Europe/Berlin\""), "{settings}");
+    assert!(settings.contains("value=\"4\""), "{settings}");
+}

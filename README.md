@@ -2,7 +2,7 @@
 
 A self-hosted automation and build runner. Jobs are written in Lua, kept in git repos, and run by a Rust daemon. The command is `tide`.
 
-Jobs, runs, live logs, folders, and settings work in the web UI. Scheduling, notifications, retention cleanup, export/import, and packaging are still planned. See `docs/design.md` for the design, `docs/roadmap.md` for the plan, and `docs/ui-concepts.html` for the UI concepts.
+Jobs, runs, live logs, folders, settings, scheduling, and export/import work in the web UI. Notifications, retention cleanup, and packaging are still planned. See `docs/design.md` for the design, `docs/roadmap.md` for the plan, and `docs/ui-concepts.html` for the UI concepts.
 
 ## Run the server
 
@@ -18,7 +18,7 @@ The web UI provides:
 - **Running** with active and queued runs, current step, elapsed time, and Cancel
 - **Jobs** with folder and job management, job configuration, Run job, run history, and live run logs
 - **Job file** with the current Lua file fetched from git in a read-only view
-- **Settings** with server limits and the SSH public key
+- **Settings** with server limits, the SSH public key, and TOML export/import with passphrase-encrypted secrets
 
 To create a job, open **Jobs**, choose **New job**, and enter the repo URL, branch, and file path, such as `examples/jobs/fortune.lua`. Use **Refresh job file** on the Configuration tab to fetch and validate it without running it.
 
