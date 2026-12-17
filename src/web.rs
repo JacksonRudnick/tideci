@@ -60,6 +60,10 @@ struct PendingImport {
     prepared: export::PreparedImport,
 }
 
+fn expire_pending_imports(pending: &mut HashMap<String, PendingImport>, now: Instant) {
+    pending.retain(|_, item| item.expires > now);
+}
+
 struct Attempt {
     failures: u32,
     blocked_until: Instant,
@@ -193,6 +197,16 @@ pub async fn router(
         logs,
         pending_imports: Arc::new(Mutex::new(HashMap::new())),
     };
+    let pending_imports = Arc::clone(&app.pending_imports);
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            ticker.tick().await;
+            if let Ok(mut pending) = pending_imports.lock() {
+                expire_pending_imports(&mut pending, Instant::now());
+            }
+        }
+    });
     Ok(Router::new()
         .route("/", get(overview))
         .route("/setup", get(setup_page).post(setup))
@@ -1015,7 +1029,21 @@ async fn save_settings(
             .await
             .map_err(internal)?;
     }
-    let token = cookie(&headers, SESSION_COOKIE).ok_or(StatusCode::UNAUTHORIZED)?;
+    let ssh_public_key = ssh::public_key(&app.data_dir).unwrap_or_default();
+    let response = render(SettingsPage {
+        csrf: &form.csrf,
+        section: "settings",
+        error: "",
+        saved: true,
+        imported: false,
+        settings: form.settings,
+        ssh_public_key,
+    })?;
+    refresh_session_cookie(&app, &headers, response).await
+}
+
+async fn refresh_session_cookie(app: &App, headers: &HeaderMap, response: Response) -> WebResult {
+    let token = cookie(headers, SESSION_COOKIE).ok_or(StatusCode::UNAUTHORIZED)?;
     let expiry = sqlx::query_scalar::<_, i64>(
         "SELECT expires_at FROM sessions WHERE token_hash = ? AND expires_at > ?",
     )
@@ -1027,17 +1055,8 @@ async fn save_settings(
     let Some(expiry) = expiry else {
         return Ok(Redirect::to("/login").into_response());
     };
-    let secure = cookie_is_secure(Some(&form.settings.base_url), &headers, app.trust_proxy);
-    let ssh_public_key = ssh::public_key(&app.data_dir).unwrap_or_default();
-    let response = render(SettingsPage {
-        csrf: &form.csrf,
-        section: "settings",
-        error: "",
-        saved: true,
-        imported: false,
-        settings: form.settings,
-        ssh_public_key,
-    })?;
+    let settings = settings_values(&app.pool).await.map_err(internal)?;
+    let secure = cookie_is_secure(Some(&settings.base_url), headers, app.trust_proxy);
     add_cookie(
         response,
         &cookie_header(
@@ -1124,20 +1143,13 @@ async fn import_submit(
         return Ok(redirect);
     }
     check_csrf(&app, &headers, &form.csrf)?;
-    match export::prepare(
-        &app.pool,
-        &form.content,
-        &form.passphrase,
-        chrono::Utc::now(),
-    )
-    .await
-    {
+    match export::prepare(&app.pool, &form.content, &form.passphrase).await {
         Ok(prepared) => {
             let token = random_token().map_err(internal)?;
             let session = session_digest(&headers);
             let mut pending = app.pending_imports.lock().map_err(internal)?;
             let now = Instant::now();
-            pending.retain(|_, item| item.expires > now);
+            expire_pending_imports(&mut pending, now);
             pending.insert(
                 token.clone(),
                 PendingImport {
@@ -1176,8 +1188,7 @@ async fn import_preview(
     let session = session_digest(&headers);
     let preview = {
         let mut pending = app.pending_imports.lock().map_err(internal)?;
-        let now = Instant::now();
-        pending.retain(|_, item| item.expires > now);
+        expire_pending_imports(&mut pending, Instant::now());
         let Some(item) = pending.get(&token).filter(|item| item.session == session) else {
             return Err(StatusCode::NOT_FOUND);
         };
@@ -1211,8 +1222,7 @@ async fn import_merge(
     let session = session_digest(&headers);
     let prepared = {
         let mut pending = app.pending_imports.lock().map_err(internal)?;
-        let now = Instant::now();
-        pending.retain(|_, item| item.expires > now);
+        expire_pending_imports(&mut pending, Instant::now());
         match pending.get(&token) {
             Some(item) if item.session == session => {}
             _ => return Err(StatusCode::NOT_FOUND),
@@ -1223,7 +1233,10 @@ async fn import_merge(
             .prepared
     };
     match export::apply(&app.pool, &app.data_dir, &prepared, chrono::Utc::now()).await {
-        Ok(()) => Ok(Redirect::to("/settings?imported=1").into_response()),
+        Ok(()) => {
+            let response = Redirect::to("/settings?imported=1").into_response();
+            refresh_session_cookie(&app, &headers, response).await
+        }
         Err(error) => render_settings_message(&app, &form.csrf, &error, false, false).await,
     }
 }
@@ -1240,8 +1253,7 @@ async fn import_cancel(
     check_csrf(&app, &headers, &form.csrf)?;
     let session = session_digest(&headers);
     let mut pending = app.pending_imports.lock().map_err(internal)?;
-    let now = Instant::now();
-    pending.retain(|_, item| item.expires > now);
+    expire_pending_imports(&mut pending, Instant::now());
     if pending
         .get(&token)
         .is_some_and(|item| item.session == session)

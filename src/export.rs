@@ -707,7 +707,6 @@ pub async fn prepare(
     pool: &SqlitePool,
     content: &str,
     passphrase: &str,
-    _now: DateTime<Utc>,
 ) -> Result<PreparedImport, String> {
     let (file, secrets) = decode(content, passphrase)?;
     let data = hydrate(file, secrets)?;

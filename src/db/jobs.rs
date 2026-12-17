@@ -47,13 +47,33 @@ fn check_queue_cap(cap: Option<i64>) -> Result<()> {
     Ok(())
 }
 
+fn validate_name<'a>(raw: &'a str, kind: &str) -> Result<&'a str> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err(format!("Enter a {kind} name.").into());
+    }
+    if name.contains('/') {
+        return Err(format!("A {kind} name cannot contain `/`.").into());
+    }
+    if name == "." || name == ".." {
+        return Err(format!("A {kind} name cannot be `.` or `..`.").into());
+    }
+    Ok(name)
+}
+
 /// Creates the job at `path` (like `sites/blog/game`), making any folders on the way that do not
 /// exist. A name already used by a folder or job at the same level is refused.
 pub async fn create_job(pool: &SqlitePool, path: &str, job: &NewJob) -> Result<i64> {
     check_queue_cap(job.queue_cap)?;
     let mut folders: Vec<&str> = path.split('/').collect();
     let name = folders.pop().unwrap_or_default();
-    if name.is_empty() || folders.iter().any(|folder| folder.is_empty()) {
+    if name.is_empty()
+        || folders.iter().any(|folder| folder.is_empty())
+        || folders
+            .iter()
+            .chain(std::iter::once(&name))
+            .any(|part| part.trim() != *part || *part == "." || *part == "..")
+    {
         return Err(format!("`{path}` is not a job path, like `sites/blog/game`").into());
     }
 
@@ -111,10 +131,7 @@ pub async fn create_job_in_folder(
     job: &NewJob,
 ) -> Result<i64> {
     check_queue_cap(job.queue_cap)?;
-    let name = name.trim();
-    if name.is_empty() {
-        return Err("Enter a job name.".into());
-    }
+    let name = validate_name(name, "job")?;
     let mut tx = pool.begin().await?;
     if let Some(folder) = folder_id {
         sqlx::query!("SELECT id FROM folders WHERE id = ?", folder)
@@ -242,13 +259,7 @@ pub fn folder_path(folders: &[FolderRow], id: i64) -> String {
 }
 
 pub async fn create_folder(pool: &SqlitePool, parent_id: Option<i64>, name: &str) -> Result<i64> {
-    let name = name.trim();
-    if name.is_empty() {
-        return Err("Enter a folder name.".into());
-    }
-    if name.contains('/') {
-        return Err("A folder name cannot contain `/`.".into());
-    }
+    let name = validate_name(name, "folder")?;
     let mut tx = pool.begin().await?;
     if let Some(parent) = parent_id {
         sqlx::query!("SELECT id FROM folders WHERE id = ?", parent)
@@ -274,13 +285,7 @@ pub async fn update_folder(
     parent_id: Option<i64>,
     name: &str,
 ) -> Result<()> {
-    let name = name.trim();
-    if name.is_empty() {
-        return Err("Enter a folder name.".into());
-    }
-    if name.contains('/') {
-        return Err("A folder name cannot contain `/`.".into());
-    }
+    let name = validate_name(name, "folder")?;
     let folders = folders(pool).await?;
     if !folders.iter().any(|f| f.id == id) {
         return Err("That folder no longer exists.".into());
@@ -384,10 +389,7 @@ pub async fn update_job(
     options: &JobOptions<'_>,
 ) -> Result<()> {
     check_queue_cap(job.queue_cap)?;
-    let name = name.trim();
-    if name.is_empty() {
-        return Err("Enter a job name.".into());
-    }
+    let name = validate_name(name, "job")?;
     let tz = crate::scheduler::timezone(pool).await?;
     let mut tx = pool.begin().await?;
     sqlx::query!("UPDATE jobs SET name = name WHERE id = ?", id)

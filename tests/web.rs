@@ -1955,7 +1955,6 @@ fn settings_export_downloads_toml_without_plaintext_secrets() {
     for secret in ["env-secret", "param-secret", "ntfy-secret"] {
         assert!(!body.contains(secret), "secret leaked: {secret}\n{body}");
     }
-    let _ = export_body;
 }
 
 fn create_export_fixture(server: &Server, session: &str, passphrase: &str) -> String {
@@ -2246,7 +2245,7 @@ fn import_merge_overwrites_matching_jobs_and_keeps_unrelated_jobs() {
         "/settings",
         &cookies,
         &format!(
-            "csrf={token}&base_url=http%3A%2F%2Flocalhost%3A8080&timezone=Europe%2FBerlin&max_concurrent=4&max_log_mb=50&retention_days=30"
+            "csrf={token}&base_url=https%3A%2F%2Fci.example.com&timezone=Asia%2FTokyo&max_concurrent=4&max_log_mb=50&retention_days=30"
         ),
     );
     assert!(saved.starts_with("HTTP/1.1 200"), "{saved}");
@@ -2285,6 +2284,23 @@ fn import_merge_overwrites_matching_jobs_and_keeps_unrelated_jobs() {
         target
             .request("POST", "/jobs", &cookies, &body)
             .starts_with("HTTP/1.1 303")
+    );
+    let set = Command::new(env!("CARGO_BIN_EXE_tide"))
+        .args([
+            "dev",
+            "set-schedule",
+            "Keep",
+            "0 3 * * *",
+            "--at",
+            "2026-01-01T00:00:00Z",
+        ])
+        .env("TIDE_DATA_DIR", &target.data)
+        .output()
+        .unwrap();
+    assert!(
+        set.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set.stderr)
     );
     for (job, form) in [
         (1, "key=FROM&value=old"),
@@ -2360,6 +2376,7 @@ fn import_merge_overwrites_matching_jobs_and_keeps_unrelated_jobs() {
         &format!("csrf={token}"),
     );
     assert!(merged.starts_with("HTTP/1.1 303"), "{merged}");
+    assert!(header(&merged, "set-cookie").contains("Secure"), "{merged}");
 
     let config = target.request("GET", "/jobs/1/config", &session, "");
     assert!(config.contains("value=\"source\""), "{config}");
@@ -2380,6 +2397,84 @@ fn import_merge_overwrites_matching_jobs_and_keeps_unrelated_jobs() {
     );
     assert!(keep.contains("value=\"main\""), "{keep}");
     let settings = target.request("GET", "/settings", &session, "");
-    assert!(settings.contains("value=\"Europe/Berlin\""), "{settings}");
+    assert!(settings.contains("value=\"Asia/Tokyo\""), "{settings}");
     assert!(settings.contains("value=\"4\""), "{settings}");
+    let keep_due: i64 = tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let pool = sqlx::SqlitePool::connect(&format!(
+            "sqlite:{}",
+            target.data.join("tideci.db").display()
+        ))
+        .await
+        .unwrap();
+        sqlx::query_scalar("SELECT next_due_at FROM jobs WHERE id = 2")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    });
+    assert_eq!(
+        keep_due % 86400,
+        18 * 3600,
+        "untouched scheduled job should move to 03:00 Asia/Tokyo"
+    );
+}
+
+#[test]
+fn job_and_folder_names_cannot_contain_path_syntax() {
+    let server = Server::start("web_name_rules");
+    let session = server.complete_setup();
+    let (page, cookies) = authed_page(&server, &session, "/folders/new");
+    let token = csrf(&page);
+    let refused = server.request(
+        "POST",
+        "/folders",
+        &cookies,
+        &format!("csrf={token}&name=..&parent_id="),
+    );
+    assert!(refused.starts_with("HTTP/1.1 200"), "{refused}");
+    assert!(
+        refused.contains("folder name cannot be `.` or `..`"),
+        "{refused}"
+    );
+
+    let (page, cookies) = authed_page(&server, &session, "/jobs/new");
+    let token = csrf(&page);
+    let refused = server.request(
+        "POST",
+        "/jobs",
+        &cookies,
+        &format!(
+            "csrf={token}&name=a%2Fb&folder_id=&repo_url=file%3A%2F%2F%2Fnope&branch=main&file_path=tide.lua"
+        ),
+    );
+    assert!(refused.starts_with("HTTP/1.1 200"), "{refused}");
+    assert!(refused.contains("job name cannot contain `/`"), "{refused}");
+
+    let (page, cookies) = authed_page(&server, &session, "/jobs/new");
+    let token = csrf(&page);
+    let created = server.request(
+        "POST",
+        "/jobs",
+        &cookies,
+        &format!(
+            "csrf={token}&name=Build&folder_id=&repo_url=file%3A%2F%2F%2Fnope&branch=main&file_path=tide.lua"
+        ),
+    );
+    assert!(created.starts_with("HTTP/1.1 303"), "{created}");
+    let (page, cookies) = authed_page(&server, &session, "/jobs/1/config");
+    let token = csrf(&page);
+    let refused = server.request(
+        "POST",
+        "/jobs/1/config",
+        &cookies,
+        &format!(
+            "csrf={token}&name=..&folder_id=&repo_url=file%3A%2F%2F%2Fnope&branch=main&file_path=tide.lua&timeout_secs=1800"
+        ),
+    );
+    assert!(refused.starts_with("HTTP/1.1 200"), "{refused}");
+    assert!(
+        refused.contains("job name cannot be `.` or `..`"),
+        "{refused}"
+    );
+    let config = server.request("GET", "/jobs/1/config", &session, "");
+    assert!(config.contains("value=\"Build\""), "{config}");
 }
