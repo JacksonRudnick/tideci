@@ -1410,3 +1410,117 @@ fn running_page_lists_active_and_queued_runs_and_cancels() {
     assert!(cancelled.starts_with("HTTP/1.1 303"), "{cancelled}");
     wait_for_run_page(&server, &session, run_id, "Cancelled");
 }
+
+#[test]
+fn current_job_file_can_be_viewed_readonly_after_fetch() {
+    let server = Server::start("web_job_file");
+    let session = server.complete_setup();
+    let url = repo(
+        "web_job_file_repo",
+        "-- visible-lua-marker\nreturn { steps = { { name = \"a\", run = { \"true\" } } } }\n",
+    );
+    let (page, cookies) = authed_page(&server, &session, "/jobs/new");
+    let token = csrf(&page);
+    let body = format!(
+        "csrf={token}&name=FileView&folder_id=&repo_url={}&branch=main&file_path=tide.lua",
+        enc(&url)
+    );
+    assert!(
+        server
+            .request("POST", "/jobs", &cookies, &body)
+            .starts_with("HTTP/1.1 303")
+    );
+
+    let before = server.request("GET", "/jobs/1/file", &session, "");
+    assert!(before.starts_with("HTTP/1.1 200"), "{before}");
+    assert!(
+        before.contains("has not been fetched from git yet"),
+        "{before}"
+    );
+
+    let (page, cookies) = authed_page(&server, &session, "/jobs/1/config");
+    assert!(page.contains("href=\"/jobs/1/file\""), "{page}");
+    let token = csrf(&page);
+    assert!(
+        server
+            .request(
+                "POST",
+                "/jobs/1/refresh",
+                &cookies,
+                &format!("csrf={token}")
+            )
+            .starts_with("HTTP/1.1 303")
+    );
+
+    let page = server.request("GET", "/jobs/1/file", &session, "");
+    assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+    assert!(page.contains("visible-lua-marker"), "{page}");
+    assert!(page.contains("Read only"), "{page}");
+    assert!(page.contains("<pre class=\"file-view\""), "{page}");
+    assert!(!page.contains("<textarea"), "{page}");
+    let job = server.request("GET", "/jobs/1", &session, "");
+    assert!(job.contains("href=\"/jobs/1/file\""), "{job}");
+}
+
+fn repo_head(url: &str) -> String {
+    let path = url.strip_prefix("file://").unwrap();
+    let out = Command::new("git")
+        .args(["--git-dir", path, "rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[test]
+fn pinned_job_file_page_shows_the_pinned_file() {
+    let server = Server::start("web_pinned_file");
+    let session = server.complete_setup();
+    let url = repo(
+        "web_pinned_file_repo",
+        "-- pinned-lua-marker\nreturn { steps = { { name = \"a\", run = { \"true\" } } } }\n",
+    );
+    let head = repo_head(&url);
+    let (page, cookies) = authed_page(&server, &session, "/jobs/new");
+    let token = csrf(&page);
+    let body = format!(
+        "csrf={token}&name=Pinned&folder_id=&repo_url={}&branch=main&file_path=tide.lua",
+        enc(&url)
+    );
+    assert!(
+        server
+            .request("POST", "/jobs", &cookies, &body)
+            .starts_with("HTTP/1.1 303")
+    );
+
+    let (page, cookies) = authed_page(&server, &session, "/jobs/1/config");
+    let token = csrf(&page);
+    let body = format!(
+        "csrf={token}&name=Pinned&folder_id=&repo_url={}&branch=main&file_path=tide.lua&timeout_secs=1800&pinned_commit={}",
+        enc(&url),
+        enc(&head)
+    );
+    assert!(
+        server
+            .request("POST", "/jobs/1/config", &cookies, &body)
+            .starts_with("HTTP/1.1 303")
+    );
+
+    let (page, cookies) = authed_page(&server, &session, "/jobs/1/config");
+    let token = csrf(&page);
+    assert!(
+        server
+            .request(
+                "POST",
+                "/jobs/1/refresh",
+                &cookies,
+                &format!("csrf={token}")
+            )
+            .starts_with("HTTP/1.1 303")
+    );
+
+    let page = server.request("GET", "/jobs/1/file", &session, "");
+    assert!(page.contains("pinned-lua-marker"), "{page}");
+    assert!(page.contains(&head[..8]), "{page}");
+    assert!(!page.contains("has not been fetched"), "{page}");
+}

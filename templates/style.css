@@ -124,6 +124,9 @@ button:disabled, .btn:disabled { opacity: .55; cursor: not-allowed; }
 .panel.empty p { color: var(--muted); margin: 0; }
 .error-panel { padding: 18px; margin-bottom: 20px; }
 .error-panel pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.6 ui-monospace, SFMono-Regular, Consolas, monospace; color: #812727; }
+.file-details { margin-bottom: 16px; }
+.file-details-list { padding: 18px 20px; }
+.file-view { margin: 0; padding: 18px; border: 1px solid var(--line); border-radius: 4px; background: var(--paper); color: var(--ink); font: 12px/1.7 ui-monospace, SFMono-Regular, Consolas, monospace; overflow: auto; white-space: pre; max-height: 70vh; tab-size: 2; }
 
 /* Tree */
 .tree { padding: 16px; overflow-x: auto; }

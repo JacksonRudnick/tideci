@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT v.id, c.commit_sha, v.content_hash, v.content\n                 FROM job_commits c JOIN job_file_versions v ON v.id = c.version_id\n                 WHERE c.job_id = ? AND c.commit_sha = ?",
+  "query": "SELECT v.id, c.commit_sha, v.content_hash, v.content, v.fetched_at\n                 FROM job_commits c JOIN job_file_versions v ON v.id = c.version_id\n                 WHERE c.job_id = ? AND c.commit_sha = ?",
   "describe": {
     "columns": [
       {
@@ -46,6 +46,17 @@
             "name": "content"
           }
         }
+      },
+      {
+        "name": "fetched_at",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "job_file_versions",
+            "name": "fetched_at"
+          }
+        }
       }
     ],
     "parameters": {
@@ -55,8 +66,9 @@
       false,
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "4335a19225623b96446ca3e681ce2add744361bd0dfd084039a7e51aefef0a17"
+  "hash": "7e77a0f2fe260e456d7b041c3714b319393885582d9028d97c2202d609cf162b"
 }

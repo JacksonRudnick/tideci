@@ -7,7 +7,7 @@
   <div><h1>{{ view.name }}</h1><p>{{ view.path }}</p></div>
   <span class="badge {{ view.status_class }}">{{ view.status_label }}</span>
 </div>
-<nav class="tabs" aria-label="Job tabs"><a href="/jobs/{{ view.id }}">Runs</a><a href="/jobs/{{ view.id }}/config" aria-current="page">Configuration</a></nav>
+<nav class="tabs" aria-label="Job tabs"><a href="/jobs/{{ view.id }}">Runs</a><a href="/jobs/{{ view.id }}/config" aria-current="page">Configuration</a><a href="/jobs/{{ view.id }}/file">Job file</a></nav>
 <div class="forms">
   {% if !notice.is_empty() %}<p class="success" role="status">{{ notice }}</p>{% endif %}
   {% if !error.is_empty() %}<p class="error" role="alert">{{ error }}</p>{% endif %}

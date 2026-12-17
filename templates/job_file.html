@@ -1,0 +1,28 @@
+{% extends "app.html" %}
+{% block title %}{{ job_name }} file · tideci{% endblock %}
+{% block crumb %}<a href="/jobs">Jobs</a> / <a href="/jobs/{{ job_id }}">{{ path }}</a> / Job file{% endblock %}
+{% block actions %}
+<a class="btn btn-primary" href="/jobs/{{ job_id }}/run">Run job</a>
+{% endblock %}
+{% block main %}
+<div class="heading">
+  <div><h1>{{ job_name }}</h1><p>Current job file from git: {{ file_path }}</p></div>
+</div>
+<nav class="tabs" aria-label="Job tabs"><a href="/jobs/{{ job_id }}">Runs</a><a href="/jobs/{{ job_id }}/config">Configuration</a><a href="/jobs/{{ job_id }}/file" aria-current="page">Job file</a></nav>
+{% if has_file %}
+<div class="section-head"><h2>Job file</h2><span>Read only</span></div>
+<div class="panel table-wrap file-details">
+  <dl class="details file-details-list">
+    <dt>File</dt><dd>{{ file_path }}</dd>
+    <dt>Version commit</dt><dd><code title="{{ commit }}">{{ commit_short }}</code></dd>
+    <dt>Content hash</dt><dd><code>{{ content_hash }}</code></dd>
+    <dt>Fetched</dt><dd>{{ fetched }}</dd>
+  </dl>
+</div>
+<pre class="file-view" tabindex="0" aria-label="Current job file">{{ content }}</pre>
+{% else %}
+<div class="panel empty">
+  <p>This job file has not been fetched from git yet. Open <a href="/jobs/{{ job_id }}/config">Configuration</a> and use Refresh job file to fetch and validate it.</p>
+</div>
+{% endif %}
+{% endblock %}

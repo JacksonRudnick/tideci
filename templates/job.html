@@ -7,7 +7,7 @@
   <div><h1>{{ name }}</h1><p>{{ path }} · {{ file }}</p></div>
   <span class="badge {{ status_class }}">{{ status_label }}</span>
 </div>
-<nav class="tabs" aria-label="Job tabs"><a href="/jobs/{{ id }}" aria-current="page">Runs</a><a href="/jobs/{{ id }}/config">Configuration</a></nav>
+<nav class="tabs" aria-label="Job tabs"><a href="/jobs/{{ id }}" aria-current="page">Runs</a><a href="/jobs/{{ id }}/config">Configuration</a><a href="/jobs/{{ id }}/file">Job file</a></nav>
 <div class="detail-grid">
   <section>
     <div class="section-head"><h2>Recent runs</h2><span>{{ run_count }}</span></div>

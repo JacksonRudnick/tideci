@@ -606,6 +606,7 @@ pub struct SavedVersion {
     pub commit_sha: String,
     pub content_hash: String,
     pub content: String,
+    pub fetched_at: i64,
 }
 
 /// The saved copy of the job file at `commit`, or of the job's current version when there is no
@@ -619,7 +620,7 @@ pub async fn saved_version(
         Some(commit) => {
             sqlx::query_as!(
                 SavedVersion,
-                "SELECT v.id, c.commit_sha, v.content_hash, v.content
+                "SELECT v.id, c.commit_sha, v.content_hash, v.content, v.fetched_at
                  FROM job_commits c JOIN job_file_versions v ON v.id = c.version_id
                  WHERE c.job_id = ? AND c.commit_sha = ?",
                 job_id,
@@ -631,7 +632,7 @@ pub async fn saved_version(
         None => {
             sqlx::query_as!(
                 SavedVersion,
-                "SELECT v.id, v.commit_sha, v.content_hash, v.content
+                "SELECT v.id, v.commit_sha, v.content_hash, v.content, v.fetched_at
                  FROM jobs j JOIN job_file_versions v ON v.id = j.current_version_id
                  WHERE j.id = ?",
                 job_id

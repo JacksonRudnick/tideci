@@ -183,6 +183,7 @@ pub async fn router(
         .route("/jobs/new", get(new_job_page))
         .route("/jobs/{id}", get(job_page))
         .route("/jobs/{id}/config", get(job_config_page).post(save_job))
+        .route("/jobs/{id}/file", get(job_file_page))
         .route("/jobs/{id}/refresh", post(refresh_job))
         .route("/jobs/{id}/delete", post(delete_job))
         .route("/jobs/{id}/wipe-workspace", post(wipe_workspace))
@@ -1820,6 +1821,76 @@ async fn job_page(
             1 => "1 run".into(),
             n => format!("{n} runs"),
         },
+    };
+    csrf_page(&app, &headers, move |csrf| {
+        let mut page = page;
+        page.csrf = csrf.to_owned();
+        render(page)
+    })
+    .await
+}
+
+#[derive(Template)]
+#[template(path = "job_file.html")]
+struct JobFilePage {
+    csrf: String,
+    section: &'static str,
+    job_id: i64,
+    job_name: String,
+    path: String,
+    file_path: String,
+    has_file: bool,
+    commit: String,
+    commit_short: String,
+    content_hash: String,
+    fetched: String,
+    content: String,
+}
+
+async fn job_file_page(
+    State(app): State<App>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<i64>,
+) -> WebResult {
+    if let Some(redirect) = gate(&app, &headers).await? {
+        return Ok(redirect);
+    }
+    let Some(job) = jobs::job(&app.pool, id).await.map_err(internal)? else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    let folders = jobs::folders(&app.pool).await.map_err(internal)?;
+    let path = match job.folder_id {
+        Some(folder) => format!("{} / {}", folder_path(&folders, folder), job.name),
+        None => job.name.clone(),
+    };
+    let saved = jobs::saved_version(&app.pool, id, job.pinned_commit.as_deref())
+        .await
+        .map_err(internal)?;
+    let page = JobFilePage {
+        csrf: String::new(),
+        section: "jobs",
+        job_id: id,
+        job_name: job.name,
+        path,
+        file_path: job.file_path,
+        has_file: saved.is_some(),
+        commit: saved
+            .as_ref()
+            .map(|v| v.commit_sha.clone())
+            .unwrap_or_default(),
+        commit_short: saved
+            .as_ref()
+            .map(|v| v.commit_sha.chars().take(8).collect())
+            .unwrap_or_default(),
+        content_hash: saved
+            .as_ref()
+            .map(|v| v.content_hash.chars().take(12).collect())
+            .unwrap_or_default(),
+        fetched: saved
+            .as_ref()
+            .map(|v| utc_timestamp(v.fetched_at as u64))
+            .unwrap_or_default(),
+        content: saved.map(|v| v.content).unwrap_or_default(),
     };
     csrf_page(&app, &headers, move |csrf| {
         let mut page = page;
