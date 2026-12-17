@@ -1,0 +1,110 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT r.id, r.job_id, j.name AS job_name, r.number, r.status, r.queued_at,\n            r.started_at,\n            (SELECT s.name FROM run_steps s\n             WHERE s.run_id = r.id AND s.status = 'running' ORDER BY s.idx DESC LIMIT 1)\n                AS current_step\n         FROM runs r JOIN jobs j ON j.id = r.job_id\n         WHERE r.status IN ('running', 'queued')\n         ORDER BY CASE WHEN r.status = 'running' THEN 0 ELSE 1 END, r.id",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "job_id",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "job_id"
+          }
+        }
+      },
+      {
+        "name": "job_name",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "name": "number",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "number"
+          }
+        }
+      },
+      {
+        "name": "status",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "name": "queued_at",
+        "ordinal": 5,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "queued_at"
+          }
+        }
+      },
+      {
+        "name": "started_at",
+        "ordinal": 6,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "started_at"
+          }
+        }
+      },
+      {
+        "name": "current_step",
+        "ordinal": 7,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "run_steps",
+            "name": "name"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "ca69a105b4c6d4517d20d4645146aacee3296410633d3885e131c57a5dc1a680"
+}

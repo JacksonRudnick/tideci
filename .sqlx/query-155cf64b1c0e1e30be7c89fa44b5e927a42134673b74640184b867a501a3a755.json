@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT job_id, status FROM runs\n         WHERE (job_id, number) IN (SELECT job_id, MAX(number) FROM runs GROUP BY job_id)",
+  "describe": {
+    "columns": [
+      {
+        "name": "job_id",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "job_id"
+          }
+        }
+      },
+      {
+        "name": "status",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "status"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "155cf64b1c0e1e30be7c89fa44b5e927a42134673b74640184b867a501a3a755"
+}

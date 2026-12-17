@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT (SELECT COUNT(*) FROM folders WHERE parent_id = ?) +\n                (SELECT COUNT(*) FROM jobs WHERE folder_id = ?) AS \"n!\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "n!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "4fbc0cf9e81e911be7fd7b894c1047ec596edef0517a53db016f2eba6e380eee"
+}

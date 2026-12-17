@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM job_file_versions WHERE job_id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "872a0a701fb7a8cdb64788c4b4ca93cda820f2fbb86f0f1aa7be75d72085796e"
+}

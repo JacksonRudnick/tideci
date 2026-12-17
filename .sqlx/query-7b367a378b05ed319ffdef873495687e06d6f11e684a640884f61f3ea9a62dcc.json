@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM job_param_overrides WHERE job_id = ? AND name = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "7b367a378b05ed319ffdef873495687e06d6f11e684a640884f61f3ea9a62dcc"
+}

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM job_commits WHERE job_id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "5fdcc88adf7a3dc5bff9a9160f3c0d83bc5ca8c6464c22d4c2f1c8da324cb559"
+}
