@@ -16,12 +16,18 @@ use crate::db::runs::{self, Queued, Running};
 use crate::db::settings;
 use crate::db::{self, DEFAULT_MAX_CONCURRENT};
 use crate::lifecycle::{self, Claimed, Context};
+use crate::logs;
 use crate::stop::Cancel;
 
 /// How often the queue is checked.
 const POLL_EVERY: Duration = Duration::from_secs(1);
 
-pub async fn run(pool: SqlitePool, data_dir: PathBuf, shutdown: impl Future<Output = ()>) {
+pub async fn run(
+    pool: SqlitePool,
+    data_dir: PathBuf,
+    logs: logs::Registry,
+    shutdown: impl Future<Output = ()>,
+) {
     // Runs that were running when the daemon last stopped can no longer finish.
     if let Err(e) =
         runs::interrupt_running(&pool, "the daemon stopped while this run was running").await
@@ -32,6 +38,7 @@ pub async fn run(pool: SqlitePool, data_dir: PathBuf, shutdown: impl Future<Outp
         pool: pool.clone(),
         handle: Handle::current(),
         data_dir,
+        logs,
     };
     let mut tick = tokio::time::interval(POLL_EVERY);
     tokio::pin!(shutdown);

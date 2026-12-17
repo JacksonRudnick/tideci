@@ -15,6 +15,7 @@ use crate::db::settings;
 use crate::git::{self, Fetched};
 use crate::loader::{self, JobFile};
 use crate::log::RunLog;
+use crate::logs;
 use crate::params::merge_params;
 use crate::protocol::{CommandEnv, GitInfo, JobStart, Outcome, RunContext, StepEvent};
 use crate::ssh;
@@ -36,12 +37,14 @@ pub struct Context {
     pub pool: SqlitePool,
     pub handle: Handle,
     pub data_dir: PathBuf,
+    pub logs: logs::Registry,
 }
 
 /// Runs a claimed run to its final status and records it. Anything that stops the run before its
 /// steps is written to the log and to the run row.
 pub fn execute(ctx: &Context, run: &Claimed, cancel: Arc<Cancel>) {
     let job_dir = ctx.data_dir.join("jobs").join(run.job_id.to_string());
+    let broadcast = ctx.logs.start(run.run_id);
     let log_limit = match ctx
         .handle
         .block_on(settings::get_i64(&ctx.pool, "max_log_mb", 50))
@@ -53,7 +56,8 @@ pub fn execute(ctx: &Context, run: &Claimed, cancel: Arc<Cancel>) {
     let (outcome, error) = match log_limit {
         Ok(limit) => match open_log(&job_dir, run.number) {
             Ok(file) => {
-                let mut log = RunLog::with_limit(Box::new(file), &[], limit);
+                let mut log =
+                    RunLog::with_limit(Box::new(file), &[], limit).with_broadcast(broadcast);
                 let (outcome, error) = run_job(ctx, &job_dir, run, cancel, &mut log);
                 log.status(&outcome);
                 (outcome, error)
@@ -74,6 +78,7 @@ pub fn execute(ctx: &Context, run: &Claimed, cancel: Arc<Cancel>) {
     if let Err(e) = finished {
         eprintln!("cannot record run {}: {e}", run.run_id);
     }
+    ctx.logs.end(run.run_id);
 }
 
 fn open_log(job_dir: &Path, number: i64) -> std::io::Result<File> {
@@ -93,6 +98,7 @@ fn run_job(
         pool,
         handle,
         data_dir,
+        ..
     } = ctx;
     let ssh = ssh::git_ssh_command(data_dir);
     let (path, job) = match handle.block_on(jobs::ui_paths(pool)) {

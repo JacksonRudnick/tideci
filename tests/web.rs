@@ -1411,6 +1411,107 @@ fn running_page_lists_active_and_queued_runs_and_cancels() {
     wait_for_run_page(&server, &session, run_id, "Cancelled");
 }
 
+fn response_body(response: &str) -> String {
+    let (head, body) = response.split_once("\r\n\r\n").unwrap_or(("", response));
+    if !head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        return body.to_string();
+    }
+    let mut out = String::new();
+    let mut rest = body;
+    while let Some((size, after)) = rest.split_once("\r\n") {
+        let Ok(size) = usize::from_str_radix(size.trim(), 16) else {
+            break;
+        };
+        if size == 0 || after.len() < size {
+            break;
+        }
+        out.push_str(&after[..size]);
+        rest = after[size..].strip_prefix("\r\n").unwrap_or(&after[size..]);
+    }
+    out
+}
+
+#[test]
+fn run_stream_sends_live_log_lines_once_and_ends() {
+    let server = Server::start("web_run_stream");
+    let session = server.complete_setup();
+    let url = repo(
+        "web_run_stream_repo",
+        "return { steps = { { name = \"slow\", run = { \"sh\", \"-c\", \"echo first; sleep 1; echo second\" } } } }\n",
+    );
+    let (page, cookies) = authed_page(&server, &session, "/jobs/new");
+    let token = csrf(&page);
+    let body = format!(
+        "csrf={token}&name=Streamer&folder_id=&repo_url={}&branch=main&file_path=tide.lua",
+        enc(&url)
+    );
+    assert!(
+        server
+            .request("POST", "/jobs", &cookies, &body)
+            .starts_with("HTTP/1.1 303")
+    );
+    let (page, cookies) = authed_page(&server, &session, "/jobs/1/run");
+    let token = csrf(&page);
+    let started = server.request(
+        "POST",
+        "/jobs/1/run",
+        &cookies,
+        &format!("csrf={token}&version="),
+    );
+    assert!(started.starts_with("HTTP/1.1 303"), "{started}");
+    let run_id: i64 = header(&started, "location")
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let response = server.request(
+        "GET",
+        &format!("/runs/{run_id}/stream?after=0"),
+        &session,
+        "",
+    );
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(header(&response, "content-type").starts_with("text/event-stream"));
+    let body = response_body(&response);
+    assert!(body.contains("event: line"), "{body}");
+    assert!(body.contains("event: end"), "{body}");
+    assert!(body.contains("first") && body.contains("second"), "{body}");
+    let total = body.matches("event: line").count();
+    assert!(
+        total >= 3,
+        "expected command echo, output lines and status: {body}"
+    );
+    for number in 1..=total {
+        assert_eq!(
+            body.matches(&format!("\"number\":{number},")).count(),
+            1,
+            "line {number} should be sent once: {body}"
+        );
+    }
+
+    let tail = server.request(
+        "GET",
+        &format!("/runs/{run_id}/stream?after=2"),
+        &session,
+        "",
+    );
+    let tail_body = response_body(&tail);
+    assert_eq!(tail_body.matches("event: line").count(), total - 2);
+    assert!(!tail_body.contains("\"number\":1,"), "{tail_body}");
+    assert!(!tail_body.contains("\"number\":2,"), "{tail_body}");
+
+    let state = server.request("GET", &format!("/runs/{run_id}/state"), &session, "");
+    let state_body = response_body(&state);
+    assert!(state_body.contains("\"status\":\"passed\""), "{state_body}");
+    assert!(state_body.contains("\"active\":false"), "{state_body}");
+    assert!(state_body.contains("\"name\":\"slow\""), "{state_body}");
+}
+
 #[test]
 fn current_job_file_can_be_viewed_readonly_after_fetch() {
     let server = Server::start("web_job_file");

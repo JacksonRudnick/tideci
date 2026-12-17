@@ -3,7 +3,10 @@
 
 use std::io::Write;
 
+use tokio::sync::broadcast;
+
 use crate::db::now;
+use crate::logs::{Event, LogLine};
 use crate::mask::mask;
 use crate::protocol::Outcome;
 
@@ -17,6 +20,7 @@ pub struct RunLog {
     cap: usize,
     truncated: bool,
     secrets: Vec<String>,
+    broadcast: Option<broadcast::Sender<Event>>,
 }
 
 impl RunLog {
@@ -44,52 +48,76 @@ impl RunLog {
             cap,
             truncated: false,
             secrets: secrets.to_vec(),
+            broadcast: None,
         }
     }
 
-    /// Writes a line, or once only the truncation marker, after the size cap is reached.
+    /// Sends each log entry to live subscribers as it is written.
+    pub fn with_broadcast(mut self, sender: broadcast::Sender<Event>) -> Self {
+        self.broadcast = Some(sender);
+        self
+    }
+
+    /// Writes a line, or once only the truncation marker, after the size cap is reached. Embedded
+    /// newlines become separate numbered lines.
     pub fn line(&mut self, text: &str) {
-        if self.truncated {
-            return;
+        for part in physical_lines(text) {
+            if self.truncated {
+                return;
+            }
+            let next = self.lines + 1;
+            let number = next as u64;
+            let line = format!("{:04} {} {}", number, stamp(), mask(part, &self.secrets));
+            if self.bytes + line.len() + 1 > self.cap {
+                self.truncated = true;
+                let marker = self.format("log truncated: the run log reached its size cap");
+                self.write(marker);
+                return;
+            }
+            self.lines = next;
+            self.bytes += line.len() + 1;
+            self.write((number, line));
         }
-        let line = self.format(text);
-        if self.bytes + line.len() + 1 > self.cap {
-            self.truncated = true;
-            let marker = self.format("log truncated: the run log reached its size cap");
-            self.write(&marker);
-            return;
-        }
-        self.bytes += line.len() + 1;
-        self.write(&line);
     }
 
     /// Writes a line even past the cap, so failures keep their cause after the cap is reached.
     pub fn print_past_cap(&mut self, text: &str) {
-        let line = self.format(text);
-        self.write(&line);
+        for part in physical_lines(text) {
+            let line = self.format(part);
+            self.write(line);
+        }
     }
 
     /// Writes the final status, unmasked: fixed text that never carries a secret.
     pub fn status(&mut self, outcome: &Outcome) {
         self.lines += 1;
-        let line = format!("{:04} {} status: {}", self.lines, stamp(), outcome);
-        self.write(&line);
+        let number = self.lines as u64;
+        let line = format!("{:04} {} status: {}", number, stamp(), outcome);
+        self.write((number, line));
     }
 
-    fn format(&mut self, text: &str) -> String {
+    fn format(&mut self, text: &str) -> (u64, String) {
         self.lines += 1;
-        format!(
-            "{:04} {} {}",
-            self.lines,
-            stamp(),
-            mask(text, &self.secrets)
+        let number = self.lines as u64;
+        (
+            number,
+            format!("{:04} {} {}", number, stamp(), mask(text, &self.secrets)),
         )
     }
 
-    fn write(&mut self, line: &str) {
+    fn write(&mut self, (number, line): (u64, String)) {
         let _ = writeln!(self.out, "{line}");
         let _ = self.out.flush();
+        if let Some(sender) = &self.broadcast {
+            let _ = sender.send(Event::Line(LogLine { number, text: line }));
+        }
     }
+}
+
+fn physical_lines(text: &str) -> impl Iterator<Item = &str> {
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    text.split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
 }
 
 /// The current time, as a log timestamp.
@@ -117,4 +145,39 @@ pub fn utc_timestamp(secs: u64) -> String {
         rem % 3600 / 60,
         rem % 60
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    struct Buffer(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn embedded_newlines_are_written_as_separate_numbered_lines() {
+        let out = Arc::new(Mutex::new(Vec::new()));
+        {
+            let mut log = RunLog::new(Box::new(Buffer(Arc::clone(&out))), &[]);
+            log.line("hello\n9999 fake");
+        }
+        let bytes = out.lock().unwrap().clone();
+        let text = String::from_utf8(bytes).unwrap();
+        let lines = crate::logs::parse_lines(&text);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].number, 1);
+        assert_eq!(lines[1].number, 2);
+        assert!(lines[1].text.ends_with("9999 fake"));
+    }
 }

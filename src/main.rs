@@ -8,6 +8,7 @@ mod globals;
 mod lifecycle;
 mod loader;
 mod log;
+mod logs;
 mod mask;
 mod params;
 mod poll;

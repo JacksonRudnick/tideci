@@ -182,3 +182,135 @@ document.addEventListener('click', async event => {
   }
 });
 
+const runLive = document.getElementById('run-live');
+if (runLive && runLive.dataset.active === 'true') {
+  const runId = runLive.dataset.runId;
+  const logEl = document.getElementById('run-log');
+  const emptyEl = document.getElementById('run-log-empty');
+  const followNote = document.getElementById('follow-note');
+  const resumeButton = document.getElementById('resume-following');
+  const statusEl = document.getElementById('run-status');
+  const startedEl = document.getElementById('run-started');
+  const elapsedEl = document.getElementById('run-elapsed');
+  const cancelForm = document.getElementById('run-cancel-form');
+  const cancellingEl = document.getElementById('run-cancelling');
+  const stepsPanel = document.getElementById('run-steps');
+  const stepsEmpty = document.getElementById('run-steps-empty');
+  const stepCount = document.getElementById('run-step-count');
+  let lastLine = Number(runLive.dataset.lastLine || 0);
+  let following = true;
+  let ended = false;
+
+  const nearBottom = () =>
+    logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 12;
+
+  function scrollToBottom() {
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+
+  function setFollowing(value) {
+    following = value;
+    if (resumeButton) resumeButton.hidden = value;
+    if (followNote) followNote.textContent = value ? 'Following live output' : 'Paused following';
+  }
+
+  function appendLine(text) {
+    if (emptyEl) emptyEl.hidden = true;
+    logEl.append(document.createTextNode(text + '\n'));
+    if (following) scrollToBottom();
+  }
+
+  logEl.addEventListener('scroll', () => {
+    setFollowing(nearBottom());
+  });
+
+  if (resumeButton) {
+    resumeButton.addEventListener('click', () => {
+      setFollowing(true);
+      scrollToBottom();
+    });
+  }
+
+  requestAnimationFrame(scrollToBottom);
+
+  const source = new EventSource(`/runs/${runId}/stream?after=${lastLine}`);
+  source.addEventListener('line', event => {
+    let item;
+    try {
+      item = JSON.parse(event.data);
+    } catch (_) {
+      return;
+    }
+    if (!item || typeof item.number !== 'number' || item.number <= lastLine) return;
+    lastLine = item.number;
+    appendLine(item.text);
+  });
+
+  function finish() {
+    if (ended) return;
+    ended = true;
+    source.close();
+    window.location.reload();
+  }
+  source.addEventListener('end', finish);
+
+  function renderSteps(steps) {
+    if (!stepsPanel || !stepsEmpty || !stepCount) return;
+    stepCount.textContent = String(steps.length);
+    stepsPanel.replaceChildren();
+    for (const step of steps) {
+      const row = document.createElement('div');
+      row.className = 'step';
+      const name = document.createElement('span');
+      name.className = 'step-name';
+      name.textContent = `${step.index}. ${step.name}`;
+      const end = document.createElement('span');
+      end.className = 'step-end';
+      const duration = document.createElement('span');
+      duration.className = 'minor';
+      duration.textContent = step.duration;
+      const badge = document.createElement('span');
+      badge.className = `badge ${step.status_class}`;
+      badge.textContent = step.status_label;
+      end.append(duration, ' ', badge);
+      row.append(name, end);
+      stepsPanel.append(row);
+    }
+    stepsPanel.hidden = steps.length === 0;
+    stepsEmpty.hidden = steps.length !== 0;
+  }
+
+  async function pollState() {
+    if (ended) return;
+    try {
+      const response = await fetch(`/runs/${runId}/state`, {
+        headers: { Accept: 'application/json' },
+      });
+      if (!response.ok) return;
+      const state = await response.json();
+      if (ended) return;
+      if (statusEl) {
+        statusEl.className = `badge ${state.status_class}`;
+        statusEl.textContent = state.status_label;
+      }
+      if (startedEl && state.started) startedEl.textContent = state.started;
+      if (elapsedEl) {
+        elapsedEl.textContent = state.elapsed;
+        if (state.since) {
+          elapsedEl.dataset.since = String(state.since);
+        } else {
+          delete elapsedEl.dataset.since;
+        }
+      }
+      if (cancelForm) cancelForm.hidden = !state.can_cancel;
+      if (cancellingEl) cancellingEl.hidden = !state.cancelling;
+      renderSteps(state.steps || []);
+      if (!state.active) finish();
+    } catch (_) {
+    }
+  }
+
+  const poll = setInterval(pollState, 1000);
+  pollState();
+  window.addEventListener('beforeunload', () => clearInterval(poll));
+}

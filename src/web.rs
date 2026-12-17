@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::convert::Infallible;
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -7,16 +9,20 @@ use std::time::{Duration, Instant};
 
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use askama::Template;
+use axum::Json;
 use axum::Router;
 use axum::extract::{ConnectInfo, Form, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use hmac::{Hmac, KeyInit, Mac};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use sqlx::{Row, SqlitePool};
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
 use url::Url;
 
 use crate::db;
@@ -24,6 +30,7 @@ use crate::db::jobs::{self, FolderRow, JobRow, NewJob};
 use crate::db::runs;
 use crate::lifecycle::{self, Context};
 use crate::log::utc_timestamp;
+use crate::logs::{self, LogLine};
 use crate::ssh;
 
 const SESSION_SECONDS: i64 = 30 * 24 * 60 * 60;
@@ -41,6 +48,7 @@ struct App {
     hash_slots: Arc<tokio::sync::Semaphore>,
     trust_proxy: bool,
     data_dir: PathBuf,
+    logs: logs::Registry,
 }
 
 struct Attempt {
@@ -153,6 +161,7 @@ pub async fn router(
     pool: SqlitePool,
     trust_proxy: bool,
     data_dir: PathBuf,
+    logs: logs::Registry,
 ) -> Result<Router, Box<dyn std::error::Error>> {
     let mut csrf_key = [0u8; 32];
     getrandom::fill(&mut csrf_key).map_err(|e| std::io::Error::other(e.to_string()))?;
@@ -171,6 +180,7 @@ pub async fn router(
         hash_slots: Arc::new(tokio::sync::Semaphore::new(4)),
         trust_proxy,
         data_dir,
+        logs,
     };
     Ok(Router::new()
         .route("/", get(overview))
@@ -193,6 +203,8 @@ pub async fn router(
         .route("/jobs/{id}/overrides/delete", post(delete_override))
         .route("/jobs/{id}/run", get(run_job_page).post(enqueue_run))
         .route("/runs/{id}", get(run_page))
+        .route("/runs/{id}/state", get(run_state))
+        .route("/runs/{id}/stream", get(run_stream))
         .route("/runs/{id}/cancel", post(cancel_run))
         .route("/folders", post(create_folder))
         .route("/folders/new", get(new_folder_page))
@@ -2233,6 +2245,7 @@ async fn refresh_job(
         pool: app.pool.clone(),
         handle: tokio::runtime::Handle::current(),
         data_dir: app.data_dir.clone(),
+        logs: app.logs.clone(),
     };
     let result = tokio::task::spawn_blocking(move || lifecycle::refresh(&ctx, id)).await;
     match result {
@@ -2606,6 +2619,9 @@ struct RunPage {
     status_label: String,
     started: String,
     elapsed: String,
+    active: bool,
+    since: i64,
+    last_line: u64,
     can_cancel: bool,
     cancelling: bool,
     trigger: String,
@@ -2624,6 +2640,23 @@ struct StepView {
     status_class: &'static str,
     status_label: String,
     duration: String,
+}
+
+fn make_step_views(steps: Vec<runs::StepRow>, now: i64) -> Vec<StepView> {
+    steps
+        .into_iter()
+        .map(|step| StepView {
+            index: (step.idx + 1).to_string(),
+            name: step.name,
+            status_class: status_class(Some(&step.status)),
+            status_label: status_label(Some(&step.status)),
+            duration: match (step.started_at, step.finished_at) {
+                (Some(start), Some(end)) => format_duration(end - start),
+                (Some(start), None) => format_duration(now - start),
+                _ => "—".into(),
+            },
+        })
+        .collect()
 }
 
 async fn run_page(
@@ -2646,9 +2679,7 @@ async fn run_page(
         .join(run.job_id.to_string())
         .join("runs")
         .join(format!("{}.log", run.number));
-    let log = fs::read(&log_path)
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        .unwrap_or_default();
+    let log = logs::read_text(&log_path);
     let active = run.status == "queued" || run.status == "running";
     let can_cancel = active && !run.cancel_requested;
     let started = run
@@ -2660,20 +2691,9 @@ async fn run_page(
         (Some(start), None) => format_duration(now - start),
         _ => "—".into(),
     };
-    let step_views = steps
-        .into_iter()
-        .map(|step| StepView {
-            index: (step.idx + 1).to_string(),
-            name: step.name,
-            status_class: status_class(Some(&step.status)),
-            status_label: status_label(Some(&step.status)),
-            duration: match (step.started_at, step.finished_at) {
-                (Some(start), Some(end)) => format_duration(end - start),
-                (Some(start), None) => format_duration(now - start),
-                _ => "—".into(),
-            },
-        })
-        .collect();
+    let step_views = make_step_views(steps, now);
+    let last_line = logs::parse_lines(&log).last().map_or(0, |line| line.number);
+    let since = run.started_at.unwrap_or(0);
     let page = RunPage {
         csrf: String::new(),
         section: "running",
@@ -2685,6 +2705,9 @@ async fn run_page(
         status_label: status_label(Some(&run.status)),
         started,
         elapsed,
+        active,
+        since,
+        last_line,
         can_cancel,
         cancelling: active && run.cancel_requested,
         trigger: run.trigger_type,
@@ -2702,6 +2725,249 @@ async fn run_page(
         render(page)
     })
     .await
+}
+
+async fn run_state(
+    State(app): State<App>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<i64>,
+) -> WebResult {
+    if let Some(redirect) = gate(&app, &headers).await? {
+        return Ok(redirect);
+    }
+    let Some(run) = runs::detail(&app.pool, id).await.map_err(internal)? else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    let now = db::now();
+    let steps = make_step_views(runs::steps(&app.pool, id).await.map_err(internal)?, now);
+    let active = run.status == "queued" || run.status == "running";
+    let elapsed = match (run.started_at, run.finished_at) {
+        (Some(start), Some(end)) => format_duration(end - start),
+        (Some(start), None) => format_duration(now - start),
+        _ => "—".into(),
+    };
+    let steps: Vec<_> = steps
+        .into_iter()
+        .map(|step| {
+            serde_json::json!({
+                "index": step.index,
+                "name": step.name,
+                "status_class": step.status_class,
+                "status_label": step.status_label,
+                "duration": step.duration,
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({
+        "active": active,
+        "status": run.status,
+        "status_class": status_class(Some(&run.status)),
+        "status_label": status_label(Some(&run.status)),
+        "elapsed": elapsed,
+        "started": run.started_at.map(|ts| utc_timestamp(ts as u64)),
+        "since": run.started_at,
+        "can_cancel": active && !run.cancel_requested,
+        "cancelling": active && run.cancel_requested,
+        "steps": steps,
+    }))
+    .into_response())
+}
+
+#[derive(Deserialize, Default)]
+struct StreamQuery {
+    after: Option<u64>,
+}
+
+fn line_event(line: &LogLine) -> SseEvent {
+    let data = serde_json::json!({
+        "number": line.number,
+        "text": line.text,
+    });
+    SseEvent::default()
+        .event("line")
+        .id(line.number.to_string())
+        .data(data.to_string())
+}
+
+/// Sends log entries with a number above `last`, updating `last`. Reads complete lines one at a
+/// time on a blocking thread so large logs and mid-write reads stay bounded. Returns false if the
+/// client disconnected.
+async fn send_file_lines(
+    path: &std::path::Path,
+    tx: &mpsc::Sender<Result<SseEvent, Infallible>>,
+    last: &mut u64,
+) -> bool {
+    let path = path.to_path_buf();
+    let tx = tx.clone();
+    let start = *last;
+    match tokio::task::spawn_blocking(move || {
+        let mut last = start;
+        let Ok(file) = fs::File::open(&path) else {
+            return (true, last);
+        };
+        let mut reader = BufReader::new(file);
+        let mut buf = String::new();
+        let mut pending: Option<LogLine> = None;
+        let mut ok = true;
+        loop {
+            buf.clear();
+            match reader.read_line(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let Some(raw) = buf.strip_suffix('\n') else {
+                        break;
+                    };
+                    let raw = raw.strip_suffix('\r').unwrap_or(raw);
+                    match logs::parse_line(raw) {
+                        Some(line) => {
+                            if let Some(prev) = pending.replace(line)
+                                && prev.number > last
+                            {
+                                if tx.blocking_send(Ok(line_event(&prev))).is_err() {
+                                    ok = false;
+                                    break;
+                                }
+                                last = prev.number;
+                            }
+                        }
+                        None => {
+                            if let Some(prev) = pending.as_mut() {
+                                prev.text.push('\n');
+                                prev.text.push_str(raw);
+                            }
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if ok
+            && let Some(prev) = pending
+            && prev.number > last
+        {
+            if tx.blocking_send(Ok(line_event(&prev))).is_err() {
+                ok = false;
+            } else {
+                last = prev.number;
+            }
+        }
+        (ok, last)
+    })
+    .await
+    {
+        Ok((ok, new_last)) => {
+            *last = new_last;
+            ok
+        }
+        Err(_) => false,
+    }
+}
+
+async fn run_stream(
+    State(app): State<App>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<i64>,
+    Query(query): Query<StreamQuery>,
+) -> WebResult {
+    if let Some(redirect) = gate(&app, &headers).await? {
+        return Ok(redirect);
+    }
+    let Some(run) = runs::detail(&app.pool, id).await.map_err(internal)? else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    let header_after = headers
+        .get("last-event-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    let after = query.after.unwrap_or(0).max(header_after);
+    let path = app
+        .data_dir
+        .join("jobs")
+        .join(run.job_id.to_string())
+        .join("runs")
+        .join(format!("{}.log", run.number));
+    let active = run.status == "queued" || run.status == "running";
+    let (tx, rx) = mpsc::channel::<Result<SseEvent, Infallible>>(512);
+    if !active {
+        tokio::spawn(async move {
+            let mut last = after;
+            if send_file_lines(&path, &tx, &mut last).await {
+                let _ = tx
+                    .send(Ok(SseEvent::default().event("end").data("end")))
+                    .await;
+            }
+        });
+    } else {
+        let mut live = app.logs.subscribe(id);
+        let pool = app.pool.clone();
+        let registry = app.logs.clone();
+        tokio::spawn(async move {
+            let mut last = after;
+            if send_file_lines(&path, &tx, &mut last).await {
+                let mut tick = tokio::time::interval(Duration::from_millis(400));
+                loop {
+                    tokio::select! {
+                        _ = tx.closed() => break,
+                        event = live.recv() => match event {
+                            Ok(logs::Event::Line(line)) => {
+                                if line.number > last {
+                                    if tx.send(Ok(line_event(&line))).await.is_err() {
+                                        break;
+                                    }
+                                    last = line.number;
+                                }
+                            }
+                            Ok(logs::Event::End) => {
+                                if send_file_lines(&path, &tx, &mut last).await {
+                                    let _ = tx
+                                        .send(Ok(SseEvent::default().event("end").data("end")))
+                                        .await;
+                                }
+                                break;
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                if !send_file_lines(&path, &tx, &mut last).await {
+                                    break;
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                if send_file_lines(&path, &tx, &mut last).await {
+                                    let _ = tx
+                                        .send(Ok(SseEvent::default().event("end").data("end")))
+                                        .await;
+                                }
+                                break;
+                            }
+                        },
+                        _ = tick.tick() => {
+                            let status = runs::status(&pool, id).await.ok().flatten();
+                            match status.as_deref() {
+                                Some("queued" | "running") => {}
+                                Some(_) => {
+                                    if send_file_lines(&path, &tx, &mut last).await {
+                                        let _ = tx
+                                            .send(Ok(SseEvent::default().event("end").data("end")))
+                                            .await;
+                                    }
+                                    break;
+                                }
+                                None => break,
+                            }
+                        }
+                    }
+                }
+            }
+            let status = runs::status(&pool, id).await.ok().flatten();
+            if !matches!(status.as_deref(), Some("queued" | "running")) {
+                registry.end(id);
+            }
+        });
+    }
+    let stream = ReceiverStream::new(rx);
+    Ok(Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response())
 }
 
 #[derive(Deserialize)]

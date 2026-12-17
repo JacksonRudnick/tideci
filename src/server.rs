@@ -10,6 +10,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use crate::config;
 use crate::db;
 use crate::dispatcher;
+use crate::logs;
 use crate::ssh;
 use crate::web;
 
@@ -22,10 +23,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         ssh::prepare(&data_dir)?;
         ssh::store_builtin_hosts(&pool).await?;
         let listener = tokio::net::TcpListener::bind(config::listen(&data_dir)?).await?;
+        let logs = logs::Registry::default();
         let router = web::router(
             pool.clone(),
             config::trust_proxy(&data_dir)?,
             data_dir.clone(),
+            logs.clone(),
         )
         .await?;
         println!("Web UI listening on http://{}", listener.local_addr()?);
@@ -39,7 +42,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             let _ = web_stop.changed().await;
         })
         .into_future();
-        let dispatch = dispatcher::run(pool, data_dir, async move {
+        let dispatch = dispatcher::run(pool, data_dir, logs, async move {
             let _ = dispatcher_stop.changed().await;
         });
         tokio::pin!(web, dispatch);
